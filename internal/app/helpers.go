@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
+	"sync"
 
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
@@ -19,6 +19,14 @@ const MaxPasswordLen = 1024
 
 // ErrPasswordTooLong is returned when a password exceeds MaxPasswordLen bytes.
 var ErrPasswordTooLong = errors.New("password must not exceed 1024 characters")
+
+// dummyHash is a real bcrypt hash that Login compares against when the
+// username does not exist, so an unknown username takes as long to reject as
+// a wrong password. It is generated on first use.
+var dummyHash = sync.OnceValue(func() string {
+	h, _ := bcrypt.GenerateFromPassword([]byte("not-a-real-password"), bcryptCost)
+	return string(h)
+})
 
 func bcryptHash(password string) (string, error) {
 	if len(password) > MaxPasswordLen {
@@ -46,30 +54,4 @@ func newID() (string, error) {
 func base64URLJSON(v any) string {
 	data, _ := json.Marshal(v)
 	return base64.RawURLEncoding.EncodeToString(data)
-}
-
-func encodeBase64URL(b []byte) string {
-	return base64.RawURLEncoding.EncodeToString(b)
-}
-
-func decodeBase64URL(s string) ([]byte, error) {
-	return base64.RawURLEncoding.DecodeString(s)
-}
-
-func splitDot(s string, n int) []string {
-	parts := strings.Split(s, ".")
-	if len(parts) != n {
-		return nil
-	}
-	return parts
-}
-
-func parseJSONMap(data []byte) (map[string]any, error) {
-	m := make(map[string]any)
-	return m, json.Unmarshal(data, &m)
-}
-
-func stringVal(m map[string]any, key string) string {
-	v, _ := m[key].(string)
-	return v
 }

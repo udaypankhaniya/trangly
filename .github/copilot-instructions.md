@@ -385,13 +385,13 @@ Checks run in order; all must pass before wizard proceeds:
 3. Docker Compose V2 CLI plugin present (minimum v2.x)
 4. Docker socket accessible (`/var/run/docker.sock`)
 5. Port `version.AppPort` available — **never hardcode 2880**
-6. **Public reachability** — hard gate; GitHub must reach this VPS before Connect GitHub is shown
+6. **Public reachability** — `trangly check` requests `<public URL>/api/version` and fails unless this instance answers; in tunnel mode (`--tunnel cloudflare|ngrok`) startup skips it because the tunnel may start later
 7. Sudo access (only required if Docker install needed)
 
 If Docker is missing → prompt user (never auto-install silently).
 If Compose plugin is missing → auto-install silently (no prompt needed).
 If socket permission denied → offer one-click `usermod -aG docker $USER` fix.
-If not publicly reachable → block wizard; show firewall fix options and Cloudflare Tunnel guide.
+If not publicly reachable → `trangly check` fails; show firewall fix options, or tunnel advice (`cloudflared`/`ngrok` pointed at `http://127.0.0.1:<port>`, `--network host` for Docker-run tunnels) in tunnel mode.
 
 ## Out of Scope — v1.0
 

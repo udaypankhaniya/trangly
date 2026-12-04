@@ -12,7 +12,7 @@ import (
 // No pipeline logic belongs here.
 type Supervisor struct {
 	mu     sync.Mutex
-	active map[string]context.CancelFunc // job ID → cancel func
+	active map[string]bool // job IDs with a running goroutine
 	wg     sync.WaitGroup
 	log    *slog.Logger
 }
@@ -20,7 +20,7 @@ type Supervisor struct {
 // NewSupervisor creates a Supervisor.
 func NewSupervisor() *Supervisor {
 	return &Supervisor{
-		active: make(map[string]context.CancelFunc),
+		active: make(map[string]bool),
 		log:    slog.Default().With("component", "supervisor"),
 	}
 }
@@ -29,12 +29,11 @@ func NewSupervisor() *Supervisor {
 // Returns an error if jobID is already active.
 func (s *Supervisor) Spawn(jobID string, fn func(ctx context.Context)) error {
 	s.mu.Lock()
-	if _, exists := s.active[jobID]; exists {
+	if s.active[jobID] {
 		s.mu.Unlock()
 		return fmt.Errorf("supervisor: job %s is already running", jobID)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	s.active[jobID] = cancel
+	s.active[jobID] = true
 	s.mu.Unlock()
 
 	s.wg.Add(1)
@@ -42,28 +41,10 @@ func (s *Supervisor) Spawn(jobID string, fn func(ctx context.Context)) error {
 		defer s.wg.Done()
 		defer s.release(jobID)
 		s.log.Info("goroutine spawned", "job_id", jobID)
-		fn(ctx)
+		fn(context.Background())
 		s.log.Info("goroutine finished", "job_id", jobID)
 	}()
 	return nil
-}
-
-// Cancel stops a running goroutine by cancelling its context.
-func (s *Supervisor) Cancel(jobID string) {
-	s.mu.Lock()
-	cancel, ok := s.active[jobID]
-	s.mu.Unlock()
-	if ok {
-		s.log.Info("cancelling goroutine", "job_id", jobID)
-		cancel()
-	}
-}
-
-// ActiveCount returns the number of goroutines currently tracked.
-func (s *Supervisor) ActiveCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.active)
 }
 
 // Drain waits for all active goroutines to exit, or until ctx is done.

@@ -107,8 +107,7 @@ func (s *Scheduler) tick(ctx context.Context) {
 	// Compute current RAM in use by running/building/health-check/swapping jobs.
 	var runningRAM int64
 	for _, j := range activeJobs {
-		switch j.Status {
-		case domain.StatusRunning, domain.StatusBuilding, domain.StatusHealthCheck, domain.StatusSwapping, domain.StatusHotSwapping:
+		if domain.IsExecuting(j.Status) {
 			runningRAM += j.RAMEstimateMB
 		}
 	}
@@ -120,7 +119,7 @@ func (s *Scheduler) tick(ctx context.Context) {
 		return
 	}
 
-	effective := min64(mem.AvailableMB, s.availableRAM-runningRAM)
+	effective := min(mem.AvailableMB, s.availableRAM-runningRAM)
 	s.log.DebugContext(ctx, "scheduler tick",
 		"free_ram_mb", mem.AvailableMB,
 		"running_ram_mb", runningRAM,
@@ -200,11 +199,4 @@ func (s *Scheduler) tick(ctx context.Context) {
 		s.log.ErrorContext(ctx, "could not spawn job goroutine",
 			"job_id", next.ID, "err", err)
 	}
-}
-
-func min64(a, b int64) int64 {
-	if a < b {
-		return a
-	}
-	return b
 }

@@ -7,6 +7,14 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.1.3] — 2026-12-04
+
+### Fixed
+
+- **VPS disk filling up after repeated deploys** — after a successful deploy, older `<project>:sha-*` images of that project are removed (the running image is never touched), and build cache unused for 7 days is pruned after every deploy
+
+---
+
 ## [0.1.2] — 2026-05-02
 
 ### Added
@@ -111,7 +119,8 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
-[Unreleased]: https://github.com/udaypankhaniya/trangly/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/udaypankhaniya/trangly/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/udaypankhaniya/trangly/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/udaypankhaniya/trangly/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/udaypankhaniya/trangly/compare/v1.0.0...v0.1.1
 [1.0.0]: https://github.com/udaypankhaniya/trangly/releases/tag/v1.0.0

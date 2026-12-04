@@ -32,7 +32,12 @@ func (j *DeployJob) ShortSHA() string {
 	return j.CommitSHA
 }
 
-// IsTerminal returns true if the job has reached a final state (success or failed).
-func (j *DeployJob) IsTerminal() bool {
-	return j.Status == StatusSuccess || j.Status == StatusFailed
+// IsExecuting reports whether status is one of the states a job is in while
+// the engine is running it.
+func IsExecuting(status string) bool {
+	switch status {
+	case StatusRunning, StatusBuilding, StatusHealthCheck, StatusSwapping, StatusHotSwapping:
+		return true
+	}
+	return false
 }

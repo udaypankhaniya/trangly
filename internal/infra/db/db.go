@@ -25,7 +25,9 @@ type DB struct {
 // and runs all pending migrations. The database file and its parent directories
 // are created if they do not exist.
 func New(path string) (*DB, error) {
-	sqlDB, err := sql.Open("sqlite", path+"?_journal_mode=WAL&_foreign_keys=on&_busy_timeout=5000")
+	// modernc.org/sqlite v1.30 reads PRAGMAs only from _pragma; the mattn-style
+	// _foreign_keys/_journal_mode/_busy_timeout keys are silently ignored.
+	sqlDB, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)")
 	if err != nil {
 		return nil, fmt.Errorf("db: open %s: %w", path, err)
 	}

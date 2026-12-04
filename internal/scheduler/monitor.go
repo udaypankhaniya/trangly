@@ -7,26 +7,30 @@ import (
 	"time"
 
 	"github.com/udaypankhaniya/trangly/internal/domain"
-	"github.com/udaypankhaniya/trangly/internal/infra/db"
+	"github.com/udaypankhaniya/trangly/internal/queue"
 )
 
 const (
 	holdWarnDuration     = 10 * time.Minute
 	holdAutoFailDuration = 30 * time.Minute
-	stuckJobDuration     = 10 * time.Minute
+	// stuckJobDuration must be longer than the engine's 30-minute job timeout,
+	// so only jobs that outlive their own timeout are treated as stuck.
+	stuckJobDuration = 40 * time.Minute
 )
 
-// Monitor watches held jobs and enforces escalation and auto-fail policies.
+// Monitor watches held and running jobs and enforces escalation and auto-fail policies.
+// Jobs are failed through the queue manager so the state machine is checked
+// and the dashboard receives the status change.
 type Monitor struct {
-	db  *db.DB
-	log *slog.Logger
+	queue *queue.Manager
+	log   *slog.Logger
 }
 
 // NewMonitor creates a Monitor.
-func NewMonitor(database *db.DB) *Monitor {
+func NewMonitor(qm *queue.Manager) *Monitor {
 	return &Monitor{
-		db:  database,
-		log: slog.Default().With("component", "monitor"),
+		queue: qm,
+		log:   slog.Default().With("component", "monitor"),
 	}
 }
 
@@ -42,15 +46,14 @@ func (m *Monitor) CheckHeld(ctx context.Context, heldJobs []*domain.DeployJob, a
 			continue
 		}
 
-		// Impossible jobs: estimate exceeds the entire available RAM budget.
-		if job.RAMEstimateMB > availableRAMMB && job.RAMEstimateMB > 0 {
+		if IsImpossible(job, availableRAMMB) {
 			m.log.WarnContext(ctx, "job estimate exceeds available RAM — failing immediately",
 				"job_id", job.ID,
 				"estimate_mb", job.RAMEstimateMB,
 				"available_mb", availableRAMMB,
 			)
-			if err := m.db.UpdateJobFinished(job.ID, domain.StatusFailed,
-				"job RAM estimate exceeds machine capacity — cannot run", now); err != nil {
+			if err := m.queue.MarkFinished(job.ID, domain.StatusFailed,
+				"job RAM estimate exceeds machine capacity — cannot run"); err != nil {
 				m.log.Error("could not auto-fail impossible job", "job_id", job.ID, "err", err)
 			}
 			continue
@@ -61,8 +64,8 @@ func (m *Monitor) CheckHeld(ctx context.Context, heldJobs []*domain.DeployJob, a
 		case held > holdAutoFailDuration:
 			m.log.WarnContext(ctx, "auto-failing job held too long",
 				"job_id", job.ID, "held_duration", held.Round(time.Second))
-			if err := m.db.UpdateJobFinished(job.ID, domain.StatusFailed,
-				"held for more than 30 minutes — insufficient memory to run", now); err != nil {
+			if err := m.queue.MarkFinished(job.ID, domain.StatusFailed,
+				"held for more than 30 minutes — insufficient memory to run"); err != nil {
 				m.log.Error("could not auto-fail held job", "job_id", job.ID, "err", err)
 			}
 		case held > holdWarnDuration:
@@ -79,19 +82,13 @@ func IsImpossible(job *domain.DeployJob, availableRAMMB int64) bool {
 	return job.RAMEstimateMB > 0 && job.RAMEstimateMB > availableRAMMB
 }
 
-// CheckStuck inspects all running (non-held, non-terminal) jobs and auto-fails
-// any that have been in running/building/health_check/swapping for longer than
-// stuckJobDuration. This is a safety net in case a pipeline stage hangs despite
-// context timeouts and process kill.
+// CheckStuck auto-fails any executing job that has been running for longer
+// than stuckJobDuration. This is a safety net in case a pipeline stage hangs
+// despite context timeouts and process kill.
 func (m *Monitor) CheckStuck(ctx context.Context, activeJobs []*domain.DeployJob) {
 	now := time.Now().UTC()
 	for _, job := range activeJobs {
-		if job.StartedAt == nil {
-			continue
-		}
-		switch job.Status {
-		case domain.StatusRunning, domain.StatusBuilding, domain.StatusHealthCheck, domain.StatusSwapping, domain.StatusHotSwapping:
-		default:
+		if job.StartedAt == nil || !domain.IsExecuting(job.Status) {
 			continue
 		}
 		elapsed := now.Sub(*job.StartedAt)
@@ -101,9 +98,8 @@ func (m *Monitor) CheckStuck(ctx context.Context, activeJobs []*domain.DeployJob
 				"status", job.Status,
 				"stuck_duration", elapsed.Round(time.Second),
 			)
-			if err := m.db.UpdateJobFinished(job.ID, domain.StatusFailed,
-				fmt.Sprintf("stuck in %s for %s — auto-failed", job.Status, elapsed.Round(time.Second)),
-				now); err != nil {
+			if err := m.queue.MarkFinished(job.ID, domain.StatusFailed,
+				fmt.Sprintf("stuck in %s for %s — auto-failed", job.Status, elapsed.Round(time.Second))); err != nil {
 				m.log.Error("could not auto-fail stuck job", "job_id", job.ID, "err", err)
 			}
 		}

@@ -40,14 +40,14 @@ func (s *ProjectService) Create(
 	installationID int64,
 	envVars string,
 ) (*domain.Project, error) {
-	encWebhook, err := s.encrypt([]byte(webhookSecret))
+	encWebhook, err := crypto.Encrypt(s.masterKey, []byte(webhookSecret))
 	if err != nil {
 		return nil, fmt.Errorf("project: encrypt webhook secret: %w", err)
 	}
 
 	var encEnv []byte
 	if envVars != "" {
-		encEnv, err = s.encrypt([]byte(envVars))
+		encEnv, err = crypto.Encrypt(s.masterKey, []byte(envVars))
 		if err != nil {
 			return nil, fmt.Errorf("project: encrypt env vars: %w", err)
 		}
@@ -78,7 +78,7 @@ func (s *ProjectService) Create(
 		return nil, fmt.Errorf("project: insert: %w", err)
 	}
 	s.log.Info("project created", "id", id, "repo", repoFullName, "deploy_mode", deployMode)
-	return s.rowToDomain(row, webhookSecret)
+	return s.rowToDomain(row, webhookSecret), nil
 }
 
 // Update modifies mutable fields of a project. WebhookSecret is not changed here;
@@ -94,7 +94,7 @@ func (s *ProjectService) Update(id, name, defaultBranch, composePath string, mem
 
 	var encEnv []byte
 	if envVars != "" {
-		encEnv, err = s.encrypt([]byte(envVars))
+		encEnv, err = crypto.Encrypt(s.masterKey, []byte(envVars))
 		if err != nil {
 			return nil, fmt.Errorf("project: encrypt env vars: %w", err)
 		}
@@ -117,7 +117,7 @@ func (s *ProjectService) Update(id, name, defaultBranch, composePath string, mem
 	if err := s.db.UpdateProject(existing); err != nil {
 		return nil, fmt.Errorf("project: update: %w", err)
 	}
-	return s.rowToDomain(existing, "")
+	return s.rowToDomain(existing, ""), nil
 }
 
 // Delete removes a project and all its associated deploy jobs (via CASCADE).
@@ -140,33 +140,13 @@ func (s *ProjectService) GetByID(id string) (*domain.Project, error) {
 	}
 	var webhookSecret string
 	if len(row.WebhookSecret) > 0 {
-		plain, err := s.decrypt(row.WebhookSecret)
+		plain, err := crypto.Decrypt(s.masterKey, row.WebhookSecret)
 		if err != nil {
 			return nil, fmt.Errorf("project: decrypt webhook secret: %w", err)
 		}
 		webhookSecret = string(plain)
 	}
-	return s.rowToDomain(row, webhookSecret)
-}
-
-// GetByRepo looks up a project by its GitHub full repo name.
-func (s *ProjectService) GetByRepo(repoFullName string) (*domain.Project, error) {
-	row, err := s.db.GetProjectByRepo(repoFullName)
-	if errors.Is(err, db.ErrNotFound) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, fmt.Errorf("project: get by repo: %w", err)
-	}
-	var webhookSecret string
-	if len(row.WebhookSecret) > 0 {
-		plain, err := s.decrypt(row.WebhookSecret)
-		if err != nil {
-			return nil, fmt.Errorf("project: decrypt webhook secret: %w", err)
-		}
-		webhookSecret = string(plain)
-	}
-	return s.rowToDomain(row, webhookSecret)
+	return s.rowToDomain(row, webhookSecret), nil
 }
 
 // List returns all projects. Credentials are NOT decrypted in list results.
@@ -177,11 +157,7 @@ func (s *ProjectService) List() ([]*domain.Project, error) {
 	}
 	projects := make([]*domain.Project, 0, len(rows))
 	for _, r := range rows {
-		p, err := s.rowToDomain(r, "")
-		if err != nil {
-			return nil, err
-		}
-		projects = append(projects, p)
+		projects = append(projects, s.rowToDomain(r, ""))
 	}
 	return projects, nil
 }
@@ -208,11 +184,11 @@ func (s *ProjectService) GetEnvVars(id string) ([]EnvVar, error) {
 	if len(row.EnvVars) == 0 {
 		return []EnvVar{}, nil
 	}
-	plain, err := s.decrypt(row.EnvVars)
+	plain, err := crypto.Decrypt(s.masterKey, row.EnvVars)
 	if err != nil {
 		return nil, fmt.Errorf("project: decrypt env vars: %w", err)
 	}
-	var vars []EnvVar
+	vars := []EnvVar{}
 	for _, line := range strings.Split(string(plain), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -223,21 +199,10 @@ func (s *ProjectService) GetEnvVars(id string) ([]EnvVar, error) {
 			vars = append(vars, EnvVar{Key: parts[0], Value: parts[1]})
 		}
 	}
-	if vars == nil {
-		return []EnvVar{}, nil
-	}
 	return vars, nil
 }
 
-func (s *ProjectService) encrypt(plain []byte) ([]byte, error) {
-	return crypto.Encrypt(s.masterKey, plain)
-}
-
-func (s *ProjectService) decrypt(enc []byte) ([]byte, error) {
-	return crypto.Decrypt(s.masterKey, enc)
-}
-
-func (s *ProjectService) rowToDomain(r *db.ProjectRow, webhookSecret string) (*domain.Project, error) {
+func (s *ProjectService) rowToDomain(r *db.ProjectRow, webhookSecret string) *domain.Project {
 	deployMode := r.DeployMode
 	if deployMode == "" {
 		deployMode = domain.DeployModeRebuild
@@ -254,5 +219,5 @@ func (s *ProjectService) rowToDomain(r *db.ProjectRow, webhookSecret string) (*d
 		InstallationID: r.InstallationID,
 		CreatedAt:      r.CreatedAt,
 		UpdatedAt:      r.UpdatedAt,
-	}, nil
+	}
 }

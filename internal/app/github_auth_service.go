@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/udaypankhaniya/trangly/internal/infra/crypto"
@@ -98,13 +99,6 @@ func (s *GitHubAuthService) HandleCallback(ctx context.Context, code, state stri
 	if err != nil {
 		return fmt.Errorf("github_auth: PEM from GitHub is not a valid RSA key: %w", err)
 	}
-
-	// Log a public key fingerprint so we can compare store-time vs use-time.
-	storeApp, err := githubapi.NewApp(creds.AppID, pemBytes)
-	if err != nil {
-		return fmt.Errorf("github_auth: PEM parse round-trip failed: %w", err)
-	}
-	_ = storeApp // logged by NewApp; fingerprint will appear as pubkey_fp
 
 	s.log.Info("PEM validated from GitHub manifest exchange",
 		"block_type", pemInfo.BlockType,
@@ -219,32 +213,13 @@ func (s *GitHubAuthService) getInstallationToken(ctx context.Context) (string, e
 	return cachedApp.GetInstallationToken(ctx, row.InstallationID)
 }
 
-// isComposeFile checks if a filename matches Docker Compose file patterns.
+// isComposeFile reports whether a filename is a Docker Compose file:
+// docker-compose.yml, compose.yaml, docker-compose.prod.yml, and so on.
 func isComposeFile(name string) bool {
-	patterns := []string{
-		"docker-compose.yml", "docker-compose.yaml",
-		"compose.yml", "compose.yaml",
+	if !strings.HasSuffix(name, ".yml") && !strings.HasSuffix(name, ".yaml") {
+		return false
 	}
-	// Exact match first.
-	for _, p := range patterns {
-		if name == p {
-			return true
-		}
-	}
-	// Prefix match for variants like docker-compose.prod.yml.
-	for _, prefix := range []string{"docker-compose.", "compose."} {
-		if len(name) > len(prefix) {
-			suffix := name[len(prefix):]
-			if hasSuffix(suffix, ".yml") || hasSuffix(suffix, ".yaml") {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func hasSuffix(s, suffix string) bool {
-	return len(s) >= len(suffix) && s[len(s)-len(suffix):] == suffix
+	return strings.HasPrefix(name, "docker-compose.") || strings.HasPrefix(name, "compose.")
 }
 
 // GetInstallURL returns the GitHub App installation URL for the user to
@@ -342,67 +317,6 @@ func (s *GitHubAuthService) Disconnect(ctx context.Context, removeFromGitHub boo
 
 	s.log.Info("GitHub App disconnected", "app_slug", row.AppSlug, "removed_from_github", removeFromGitHub)
 	return nil
-}
-
-// validCommitStates are the allowed GitHub commit status states.
-var validCommitStates = map[string]bool{
-	"pending": true, "success": true, "failure": true, "error": true,
-}
-
-// SetCommitStatus sets the commit status on a specific SHA via the GitHub Statuses API.
-// repoFullName must be in "owner/repo" format.
-// state must be one of: "pending", "success", "failure", "error".
-func (s *GitHubAuthService) SetCommitStatus(ctx context.Context, repoFullName, sha, state, description string) error {
-	if !validCommitStates[state] {
-		return fmt.Errorf("github_auth: invalid commit status state %q", state)
-	}
-
-	row, err := s.db.GetGitHubApp()
-	if errors.Is(err, db.ErrNotFound) {
-		return fmt.Errorf("github_auth: app not connected")
-	}
-	if err != nil {
-		return fmt.Errorf("github_auth: get app: %w", err)
-	}
-	if row.InstallationID == 0 {
-		return fmt.Errorf("github_auth: app not installed on any repositories yet")
-	}
-
-	pemPlain, err := crypto.Decrypt(s.masterKey, row.PEM)
-	if err != nil {
-		return fmt.Errorf("github_auth: decrypt PEM: %w", err)
-	}
-
-	app, err := githubapi.NewApp(row.AppID, pemPlain)
-	if err != nil {
-		return fmt.Errorf("github_auth: parse private key: %w", err)
-	}
-
-	cachedApp := githubapi.NewCachedApp(app, s.tokenCache)
-	token, err := cachedApp.GetInstallationToken(ctx, row.InstallationID)
-	if err != nil {
-		return fmt.Errorf("github_auth: get installation token: %w", err)
-	}
-
-	if err := githubapi.WithRetry(ctx, func() error {
-		return githubapi.SetCommitStatus(ctx, token, repoFullName, sha, state, description)
-	}); err != nil {
-		return fmt.Errorf("github_auth: set commit status: %w", err)
-	}
-
-	s.log.Info("commit status set",
-		"repo", repoFullName,
-		"sha", sha[:minInt(7, len(sha))],
-		"state", state,
-	)
-	return nil
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }
 
 // buildManifest returns the JSON manifest payload for GitHub App creation.

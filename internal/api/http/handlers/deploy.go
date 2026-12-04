@@ -87,22 +87,13 @@ func (h *DeployHandler) TriggerDeploy(c *fiber.Ctx) error {
 	return respondJSON(c, fiber.StatusCreated, job)
 }
 
-// allowedSortBy is the set of column names the client may sort by.
-var allowedSortBy = map[string]bool{
-	"queued_at":   true,
-	"status":      true,
-	"branch":      true,
-	"commit_sha":  true,
-	"finished_at": true,
-}
-
 // ListDeployments handles GET /api/deployments.
 // Supports server-side sorting, searching, filtering, and pagination.
 //
 //	Query params:
 //	  limit      int    (1–100, default 20)
 //	  offset     int    (≥0, default 0)
-//	  sort_by    string (queued_at|status|branch|commit_sha|finished_at)
+//	  sort_by    string (queued_at|status|branch|commit_sha|finished_at; validated by the db layer)
 //	  sort_dir   string (asc|desc, default desc)
 //	  search     string (partial match on commit, branch, error, project name/repo)
 //	  project_id string (optional filter)
@@ -121,15 +112,6 @@ func (h *DeployHandler) ListDeployments(c *fiber.Ctx) error {
 		}
 	}
 
-	sortBy := "queued_at"
-	if v := c.Query("sort_by"); v != "" && allowedSortBy[v] {
-		sortBy = v
-	}
-	sortDir := "DESC"
-	if v := strings.ToUpper(c.Query("sort_dir")); v == "ASC" {
-		sortDir = "ASC"
-	}
-
 	search := strings.TrimSpace(c.Query("search"))
 	if len(search) > 100 {
 		search = search[:100]
@@ -138,8 +120,8 @@ func (h *DeployHandler) ListDeployments(c *fiber.Ctx) error {
 	params := db.DeploymentQueryParams{
 		Limit:     limit,
 		Offset:    offset,
-		SortBy:    sortBy,
-		SortDir:   sortDir,
+		SortBy:    c.Query("sort_by"),
+		SortDir:   strings.ToUpper(c.Query("sort_dir")),
 		Search:    search,
 		ProjectID: c.Query("project_id"),
 		Status:    c.Query("status"),

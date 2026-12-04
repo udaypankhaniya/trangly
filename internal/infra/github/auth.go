@@ -7,11 +7,9 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
-	"log/slog"
 	"time"
 )
 
@@ -25,9 +23,8 @@ type App struct {
 
 // APIError represents a non-success HTTP response from the GitHub API.
 type APIError struct {
-	Status     int
-	Body       string
-	RetryAfter time.Duration // Parsed from Retry-After header on 429 responses.
+	Status int
+	Body   string
 }
 
 func (e *APIError) Error() string {
@@ -66,20 +63,7 @@ func ValidatePEM(pemBytes []byte) (*PEMInfo, error) {
 	return &PEMInfo{BlockType: block.Type, KeyBits: bits}, nil
 }
 
-// pubKeyFingerprint returns a hex-encoded SHA256 hash of the DER-encoded
-// RSA public key. This fingerprint uniquely identifies the key pair and can
-// be compared between store-time and use-time to detect data corruption.
-func pubKeyFingerprint(key *rsa.PrivateKey) string {
-	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
-	if err != nil {
-		return "<marshal-error>"
-	}
-	h := sha256.Sum256(der)
-	return hex.EncodeToString(h[:8]) // first 8 bytes = 16 hex chars
-}
-
 // NewApp parses the PEM-encoded RSA private key and returns an App ready for JWT signing.
-// Logs key metadata (block type, bit length) for diagnostics — never the key itself.
 func NewApp(appID int64, pemBytes []byte) (*App, error) {
 	block, _ := pem.Decode(pemBytes)
 	if block == nil {
@@ -90,13 +74,6 @@ func NewApp(appID int64, pemBytes []byte) (*App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("github: parse private key (block_type=%s): %w", block.Type, err)
 	}
-
-	slog.Info("github: RSA key loaded",
-		"app_id", appID,
-		"block_type", block.Type,
-		"key_bits", key.N.BitLen(),
-		"pubkey_fp", pubKeyFingerprint(key),
-	)
 
 	return &App{AppID: appID, Key: key}, nil
 }

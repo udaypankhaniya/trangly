@@ -35,11 +35,9 @@ func Clone(ctx context.Context, repoURL, token, targetDir, commitSHA string) err
 		return fmt.Errorf("git: clone: %w", err)
 	}
 
-	// Fetch the exact commit in case depth=1 doesn't include it.
-	if err := run(ctx, targetDir, "git", "fetch", "--depth=1", "origin", commitSHA); err != nil {
-		// Non-fatal: the commit may already be present from the clone.
-		_ = err
-	}
+	// Fetch the exact commit in case depth=1 doesn't include it. A failure is
+	// not fatal: the commit may already be present from the clone.
+	_ = run(ctx, targetDir, "git", "fetch", "--depth=1", "origin", commitSHA)
 
 	// Checkout the specific commit SHA.
 	if err := run(ctx, targetDir, "git", "checkout", commitSHA); err != nil {
@@ -73,21 +71,19 @@ func ResolveHEAD(ctx context.Context, dir string) (string, error) {
 
 // injectToken rewrites an https:// GitHub URL to embed x-access-token authentication.
 func injectToken(repoURL, token string) string {
-	const prefix = "https://"
-	if len(repoURL) > len(prefix) && repoURL[:len(prefix)] == prefix {
-		return prefix + "x-access-token:" + token + "@" + repoURL[len(prefix):]
+	rest, ok := strings.CutPrefix(repoURL, "https://")
+	if !ok {
+		return repoURL
 	}
-	return repoURL
+	return "https://x-access-token:" + token + "@" + rest
 }
 
-// run executes a git command, streaming both stdout and stderr to /dev/null.
+// run executes a git command and discards its output. The output is not
+// logged because git error messages can echo the token-bearing clone URL.
 // dir is the working directory; pass "" to use the current directory.
 func run(ctx context.Context, dir string, args ...string) error {
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...) //nolint:gosec
 	cmd.Dir = dir
-	// Discard output — callers stream Docker logs via the log file, not git output.
-	cmd.Stdout = nil
-	cmd.Stderr = nil
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("%v: %w", args, err)
 	}

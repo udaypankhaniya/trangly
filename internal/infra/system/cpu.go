@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // CPUInfo holds host CPU usage as a percentage (0-100).
@@ -15,27 +16,32 @@ type CPUInfo struct {
 	UsagePercent float64
 }
 
-// ReadCPUInfo returns an approximate CPU usage percentage by reading /proc/stat twice.
-// On first call it returns 0 since there is no prior sample.
+// The /proc/stat counters from the previous ReadCPUInfo call.
+var (
+	cpuMu     sync.Mutex
+	lastIdle  int64
+	lastTotal int64
+)
+
+// ReadCPUInfo returns the CPU usage since the previous call, read from
+// /proc/stat. The first call returns the average since boot.
 func ReadCPUInfo() (CPUInfo, error) {
-	idle1, total1, err := readCPUSample()
-	if err != nil {
-		return CPUInfo{}, err
-	}
-	// We cannot sleep here (this is a synchronous handler), so we return the
-	// instantaneous load average as an approximation instead.
-	idle2, total2, err := readCPUSample()
+	idle, total, err := readCPUSample()
 	if err != nil {
 		return CPUInfo{}, err
 	}
 
-	idleDelta := float64(idle2 - idle1)
-	totalDelta := float64(total2 - total1)
-	if totalDelta == 0 {
-		// Fallback: read load average
-		return readLoadAvg()
+	cpuMu.Lock()
+	idleDelta := idle - lastIdle
+	totalDelta := total - lastTotal
+	lastIdle = idle
+	lastTotal = total
+	cpuMu.Unlock()
+
+	if totalDelta <= 0 {
+		return CPUInfo{}, nil
 	}
-	usage := (1.0 - idleDelta/totalDelta) * 100
+	usage := (1.0 - float64(idleDelta)/float64(totalDelta)) * 100
 	if usage < 0 {
 		usage = 0
 	}
@@ -70,25 +76,4 @@ func readCPUSample() (idle, total int64, err error) {
 		return idle, sum, nil
 	}
 	return 0, 0, fmt.Errorf("cpu: no cpu line in /proc/stat")
-}
-
-func readLoadAvg() (CPUInfo, error) {
-	data, err := os.ReadFile("/proc/loadavg")
-	if err != nil {
-		return CPUInfo{}, fmt.Errorf("cpu: read /proc/loadavg: %w", err)
-	}
-	fields := strings.Fields(string(data))
-	if len(fields) < 1 {
-		return CPUInfo{}, fmt.Errorf("cpu: unexpected /proc/loadavg format")
-	}
-	load, err := strconv.ParseFloat(fields[0], 64)
-	if err != nil {
-		return CPUInfo{}, fmt.Errorf("cpu: parse load average: %w", err)
-	}
-	// Normalize to percentage (rough approximation using 1 core)
-	usage := load * 100
-	if usage > 100 {
-		usage = 100
-	}
-	return CPUInfo{UsagePercent: usage}, nil
 }

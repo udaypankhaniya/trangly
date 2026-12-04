@@ -4,6 +4,7 @@ package system
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/udaypankhaniya/trangly/internal/config"
 	"github.com/udaypankhaniya/trangly/pkg/version"
 )
 
@@ -25,21 +27,58 @@ type CheckResult struct {
 	Fix    string `json:"fix,omitempty"`
 }
 
-// RunChecks executes all 7 preflight checks in order and returns the results.
-// The checks are run sequentially because later checks can depend on earlier ones.
-func RunChecks(ctx context.Context) []CheckResult {
+// CheckOptions configures RunChecks.
+type CheckOptions struct {
+	// PublicURL is the URL GitHub uses to reach this server; may be empty.
+	PublicURL string
+	// Tunnel is the tunnel in front of this server, if any.
+	Tunnel config.TunnelMode
+	// Port is the server port; 0 means version.AppPort.
+	Port int
+	// ProbePublicURL requests PublicURL to verify it reaches this server.
+	// Only set it when the server is already running (the `check` command).
+	ProbePublicURL bool
+}
+
+// RunChecks executes the preflight checks in order and returns the results.
+func RunChecks(ctx context.Context, opts CheckOptions) []CheckResult {
+	port := opts.Port
+	if port == 0 {
+		port = version.AppPort
+	}
+
 	results := make([]CheckResult, 0, 7)
 	results = append(results, checkOS())
 	results = append(results, checkDocker())
 	results = append(results, checkDockerCompose())
 	results = append(results, checkDockerSocket())
-	results = append(results, checkPort(version.AppPort))
-	results = append(results, checkPublicReachability(ctx, version.AppPort))
+	if opts.ProbePublicURL && opts.PublicURL != "" {
+		reach := checkPublicURL(ctx, http.DefaultClient, opts.PublicURL, port, opts.Tunnel)
+		results = append(results, resolvePortCheck(checkPort(port), reach, port))
+		results = append(results, reach)
+	} else {
+		results = append(results, checkPort(port))
+		results = append(results, checkPublicReachability(ctx, port, opts.Tunnel))
+	}
 	results = append(results, checkSudo())
 	return results
 }
 
-// AllPassed returns true if every check in the list is "ok" or "skip".
+// resolvePortCheck turns a busy-port failure into ok when the public URL check
+// proved this server is the one listening there — `check` is run while the
+// server is up, so its own port is expected to be in use.
+func resolvePortCheck(portResult, reachResult CheckResult, port int) CheckResult {
+	if portResult.Status == "fail" && reachResult.Status == "ok" {
+		return CheckResult{
+			Name:   portResult.Name,
+			Status: "ok",
+			Detail: fmt.Sprintf("Port %d is in use by this %s server.", port, version.AppName),
+		}
+	}
+	return portResult
+}
+
+// AllPassed returns true if no check in the list has status "fail".
 func AllPassed(results []CheckResult) bool {
 	for _, r := range results {
 		if r.Status == "fail" {
@@ -186,7 +225,17 @@ func checkPort(port int) CheckResult {
 	}
 }
 
-func checkPublicReachability(ctx context.Context, port int) CheckResult {
+func checkPublicReachability(ctx context.Context, port int, tunnel config.TunnelMode) CheckResult {
+	// Behind a tunnel no inbound port is needed, and the tunnel may start after
+	// this server, so there is nothing to verify here; `check` probes the URL.
+	if tunnel.IsTunnel() {
+		return CheckResult{
+			Name:   "Public reachability",
+			Status: "skip",
+			Detail: fmt.Sprintf("Tunnel mode — run \"%s check\" once the tunnel is up to verify the public URL.", version.AppBinary),
+		}
+	}
+
 	// On Windows (development mode), skip the reachability check — developers
 	// typically use tunnels (ngrok, Cloudflare Tunnel) that cannot be probed
 	// from the server side.
@@ -230,6 +279,68 @@ func checkPublicReachability(ctx context.Context, port int) CheckResult {
 			port, port,
 		),
 	}
+}
+
+// checkPublicURL requests <publicURL>/api/version and passes only if this
+// instance answers, which proves GitHub can reach it. It is only run by the
+// `check` command: during startup the server is not listening yet.
+func checkPublicURL(ctx context.Context, client *http.Client, publicURL string, port int, tunnel config.TunnelMode) CheckResult {
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, publicURL+"/api/version", nil)
+	if err != nil {
+		return publicURLFail(port, tunnel, fmt.Sprintf("Invalid public URL %s: %v", publicURL, err))
+	}
+	req.Header.Set("User-Agent", version.AppName+"/"+version.Version)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return publicURLFail(port, tunnel, fmt.Sprintf("Could not reach %s: %v", publicURL, err))
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return publicURLFail(port, tunnel, fmt.Sprintf("%s/api/version returned HTTP %d.", publicURL, resp.StatusCode))
+	}
+
+	var body struct {
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return publicURLFail(port, tunnel, fmt.Sprintf("%s/api/version did not return %s version info.", publicURL, version.AppName))
+	}
+	if body.Version != version.Version {
+		return publicURLFail(port, tunnel, fmt.Sprintf(
+			"%s answers with version %s, but this server is %s — the URL points at a different instance.",
+			publicURL, body.Version, version.Version,
+		))
+	}
+
+	return CheckResult{
+		Name:   "Public reachability",
+		Status: "ok",
+		Detail: fmt.Sprintf("%s reaches this server.", publicURL),
+	}
+}
+
+// publicURLFail builds the failed public URL check, with advice for the
+// tunnel or for opening the firewall port.
+func publicURLFail(port int, tunnel config.TunnelMode, detail string) CheckResult {
+	if tunnel.IsTunnel() {
+		return CheckResult{
+			Name:   "Public reachability",
+			Status: "fail",
+			Detail: detail,
+			Fix: fmt.Sprintf(
+				"Is cloudflared/ngrok running and pointed at http://127.0.0.1:%d?\n"+
+					"If it runs in a Docker container, start that container with --network host\n"+
+					"(network_mode: host in Compose) so it can reach 127.0.0.1.",
+				port,
+			),
+		}
+	}
+	return checkReachabilityFail(port, detail)
 }
 
 func checkReachabilityFail(port int, detail string) CheckResult {

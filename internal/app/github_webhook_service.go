@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 
-	"github.com/udaypankhaniya/trangly/internal/domain"
 	"github.com/udaypankhaniya/trangly/internal/infra/crypto"
 	"github.com/udaypankhaniya/trangly/internal/infra/db"
 )
@@ -51,9 +51,9 @@ func (s *GitHubWebhookService) RouteEvent(ctx context.Context, eventType string,
 	}
 }
 
-// GetWebhookSecretForRepo returns the decrypted webhook secret for a given repository.
-// This is used by the webhook handler to validate the X-Hub-Signature-256 header.
-func (s *GitHubWebhookService) GetWebhookSecretForRepo(repoFullName string) (string, error) {
+// GetWebhookSecret returns the decrypted GitHub App webhook secret.
+// The webhook handler uses it to validate the X-Hub-Signature-256 header.
+func (s *GitHubWebhookService) GetWebhookSecret() (string, error) {
 	row, err := s.db.GetGitHubApp()
 	if err != nil {
 		return "", fmt.Errorf("webhook: get app: %w", err)
@@ -91,7 +91,7 @@ func (s *GitHubWebhookService) handlePush(ctx context.Context, payload []byte) e
 		return fmt.Errorf("webhook: parse push event: %w", err)
 	}
 
-	branch := branchFromRef(event.Ref)
+	branch := strings.TrimPrefix(event.Ref, "refs/heads/")
 	repoFullName := event.Repository.FullName
 	commitSHA := event.After
 
@@ -139,15 +139,15 @@ func (s *GitHubWebhookService) handleCreate(ctx context.Context, payload []byte)
 	repoFullName := event.Repository.FullName
 	s.log.Info("tag created", "repo", repoFullName, "tag", event.Ref)
 
-	// Tag-based deploys: look up project and trigger with the tag ref as the SHA placeholder.
-	// The fetch stage will resolve the actual commit SHA.
+	// Tag-based deploys: git checks out the tag by name, so the tag is passed
+	// as the commit to deploy and recorded in the branch field.
 	row, err := s.db.GetProjectByRepo(repoFullName)
 	if err != nil {
 		s.log.Debug("no project for repo, skipping tag deploy", "repo", repoFullName)
 		return nil
 	}
 
-	job, err := s.deploySvc.Trigger(row.ID, event.Ref, domain.StatusPending)
+	job, err := s.deploySvc.Trigger(row.ID, event.Ref, event.Ref)
 	if err != nil {
 		return fmt.Errorf("webhook: trigger deploy from tag: %w", err)
 	}
@@ -181,13 +181,4 @@ func (s *GitHubWebhookService) handleInstallation(ctx context.Context, payload [
 
 	s.log.Info("GitHub App installed", "installation_id", event.Installation.ID)
 	return nil
-}
-
-// branchFromRef extracts the branch name from a full git ref (e.g. "refs/heads/main" → "main").
-func branchFromRef(ref string) string {
-	const prefix = "refs/heads/"
-	if len(ref) > len(prefix) && ref[:len(prefix)] == prefix {
-		return ref[len(prefix):]
-	}
-	return ref
 }

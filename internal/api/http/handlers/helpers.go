@@ -12,7 +12,7 @@ import (
 // defaultRequestTimeout is the deadline applied to every non-SSE service call.
 const defaultRequestTimeout = 10 * time.Second
 
-// requestCtx creates a request-scoped context.Context with a timeout.
+// requestCtx creates a context.Context with the default request timeout.
 //
 // IMPORTANT — Fiber runs on fasthttp, where c.Context() returns a
 // *fasthttp.RequestCtx that is recycled after the handler returns.
@@ -20,10 +20,10 @@ const defaultRequestTimeout = 10 * time.Second
 //
 // Every handler that calls a service should do:
 //
-//	ctx, cancel := requestCtx(c)
+//	ctx, cancel := requestCtx()
 //	defer cancel()
 //	// pass ctx to service calls
-func requestCtx(_ *fiber.Ctx) (context.Context, context.CancelFunc) {
+func requestCtx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), defaultRequestTimeout)
 }
 

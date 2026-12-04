@@ -1,5 +1,3 @@
-// Package system provides host-level introspection: OS detection, memory reading,
-// and preflight checks. All three files in this package are independent of each other.
 package system
 
 import (

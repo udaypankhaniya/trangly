@@ -19,7 +19,8 @@ class ApiClient {
 
   setToken(token) {
     localStorage.setItem(this.TOKEN_KEY, token);
-    const exp = new Date(Date.now() + 7 * 86400 * 1000).toUTCString();
+    // Matches the 24-hour lifetime of the JWT issued by the server.
+    const exp = new Date(Date.now() + 86400 * 1000).toUTCString();
     // Add Secure flag only when served over HTTPS so the cookie is not transmitted
     // over plain HTTP (v1.0 may run without TLS on a LAN / localhost).
     const sec = location.protocol === 'https:' ? '; Secure' : '';
@@ -140,17 +141,6 @@ class ApiClient {
     const token = this.getToken();
     const sep = path.includes('?') ? '&' : '?';
     return new EventSource(path + sep + 'token=' + encodeURIComponent(token));
-  }
-
-  // ── Utilities ───────────────────────────────────────────────────
-
-  timeAgo(dateStr) {
-    if (!dateStr) return '';
-    const diff = (Date.now() - new Date(dateStr).getTime()) / 1000;
-    if (diff < 60)    return Math.floor(diff) + 's ago';
-    if (diff < 3600)  return Math.floor(diff / 60) + 'm ago';
-    if (diff < 86400) return Math.floor(diff / 3600) + 'h ago';
-    return Math.floor(diff / 86400) + 'd ago';
   }
 }
 

@@ -237,6 +237,25 @@ Override the data directory or port at runtime:
 trangly start --data-dir /opt/trangly --port 2880
 ```
 
+### Running behind a tunnel
+
+No public IP, or don't want to expose one? Run [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/) or [ngrok](https://ngrok.com/) yourself and put Trangly behind it:
+
+1. Run `trangly setup` and choose **Cloudflare Tunnel** or **ngrok**, then enter the tunnel's `https://` URL. This is saved to `~/.trangly/setup.conf`.
+2. Point the tunnel at `http://127.0.0.1:2880`. In tunnel mode Trangly listens on `127.0.0.1` only, so the port is not reachable on the server's public IP.
+3. Run `trangly check` once the tunnel is up — **Public reachability** requests `<your URL>/api/version` and passes only if it reaches this server.
+4. `sudo trangly install` writes the tunnel settings into the systemd service.
+
+Login and webhook rate limits use the real visitor IP from the tunnel (`CF-Connecting-IP` for Cloudflare, the `X-Forwarded-For` entry ngrok adds), and only trust those headers on requests that come from the local machine.
+
+If the tunnel runs in a Docker container, start that container with `--network host` (`network_mode: host` in Compose) so it can reach `127.0.0.1` on the host. Avoid `--listen` with a bridge IP for this: the visitor-IP headers are only trusted from `127.0.0.1`, so every visitor would share one rate limit.
+
+Run `trangly setup` again at any time to change these settings; on an existing install it skips the admin prompts. Flags override `setup.conf`:
+
+```bash
+trangly start --tunnel cloudflare --base-url https://deploy.example.com
+```
+
 ---
 
 ## CLI Reference

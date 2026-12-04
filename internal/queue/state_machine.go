@@ -1,5 +1,3 @@
-// Package queue manages per-project job queues and job state transitions.
-// The state machine is the single source of truth for all status changes.
 package queue
 
 import (

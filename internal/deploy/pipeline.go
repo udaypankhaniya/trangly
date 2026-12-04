@@ -54,14 +54,10 @@ func (p *Pipeline) WorkspaceDir(job *domain.DeployJob) string {
 	return filepath.Join(p.WorkspacesDir, job.ProjectID, job.ID)
 }
 
-// composeEnv returns a copy of the current process environment with
-// COMPOSE_PROJECT_NAME set. The copy prevents races when concurrent builds
-// append to the shared backing array returned by os.Environ().
+// composeEnv returns the current process environment with
+// COMPOSE_PROJECT_NAME set, plus any extra KEY=VALUE entries.
+// os.Environ returns a new slice on every call, so appending is safe.
 func composeEnv(projectSlug string, extra ...string) []string {
-	base := os.Environ()
-	env := make([]string, len(base), len(base)+1+len(extra))
-	copy(env, base)
-	env = append(env, "COMPOSE_PROJECT_NAME="+projectSlug)
-	env = append(env, extra...)
-	return env
+	env := append(os.Environ(), "COMPOSE_PROJECT_NAME="+projectSlug)
+	return append(env, extra...)
 }

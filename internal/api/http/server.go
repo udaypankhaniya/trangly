@@ -6,6 +6,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 	"github.com/udaypankhaniya/trangly/internal/api/http/middleware"
 	"github.com/udaypankhaniya/trangly/internal/api/sse"
 	"github.com/udaypankhaniya/trangly/internal/app"
+	"github.com/udaypankhaniya/trangly/internal/config"
 	"github.com/udaypankhaniya/trangly/internal/infra/db"
 	"github.com/udaypankhaniya/trangly/internal/infra/docker"
 	"github.com/udaypankhaniya/trangly/internal/queue"
@@ -30,6 +33,7 @@ import (
 // Server is the Trangly HTTP server backed by Fiber v2.
 type Server struct {
 	app  *fiber.App
+	host string
 	port int
 	log  *slog.Logger
 }
@@ -41,9 +45,11 @@ type Config struct {
 	// ShutdownCh is closed when the server is shutting down.
 	// Used to stop background goroutines such as rate limiter cleanup.
 	ShutdownCh <-chan struct{}
-	// TrustProxy controls whether X-Forwarded-For is trusted for IP extraction in the
-	// rate limiter. Set true only when running behind a known trusted reverse proxy.
-	TrustProxy     bool
+	// Tunnel is the tunnel in front of the server; it decides where the rate
+	// limiter reads the client IP from.
+	Tunnel config.TunnelMode
+	// ListenHost is the host/IP to bind to; empty means all interfaces.
+	ListenHost     string
 	DB             *db.DB
 	Docker         *docker.Client
 	AuthSvc        *app.AuthService
@@ -59,6 +65,7 @@ type Config struct {
 // NewServer creates and configures the HTTP server without starting it.
 func NewServer(cfg Config) *Server {
 	s := &Server{
+		host: cfg.ListenHost,
 		port: cfg.Port,
 		log:  slog.Default().With("component", "http_server"),
 	}
@@ -69,12 +76,11 @@ func NewServer(cfg Config) *Server {
 		ReadTimeout:  0,
 		WriteTimeout: 0,
 		IdleTimeout:  120 * time.Second,
-		// Match previous 10 MB limit from io.LimitReader in webhook handler.
-		BodyLimit:                10 * 1024 * 1024,
-		DisableStartupMessage:    true,
-		StreamRequestBody:        true,
-		DisableDefaultDate:       true,
-		DisableHeaderNormalizing: false,
+		// Request bodies, including GitHub webhook payloads, are limited to 10 MB.
+		BodyLimit:             10 * 1024 * 1024,
+		DisableStartupMessage: true,
+		StreamRequestBody:     true,
+		DisableDefaultDate:    true,
 		// Centralized JSON error handler for unhandled errors.
 		// Framework-level fiber.Error messages (e.g. "Not Found") are passed through;
 		// all other internal errors are collapsed to avoid leaking Go internals.
@@ -130,11 +136,11 @@ func NewServer(cfg Config) *Server {
 	fiberApp.Get("/api/setup/status", sysh.SetupStatus)
 	fiberApp.Post("/api/setup", sysh.Setup)
 	// Login is rate-limited to 5 attempts/min per IP to block brute-force attacks.
-	fiberApp.Post("/api/auth/login", middleware.RateLimit(5, time.Minute, cfg.TrustProxy, cfg.ShutdownCh), authh.Login)
+	fiberApp.Post("/api/auth/login", middleware.RateLimit(5, time.Minute, cfg.Tunnel, cfg.ShutdownCh), authh.Login)
 	fiberApp.Get("/api/github/callback", ghh.Callback)
 
 	// --- Webhook (rate-limited, not JWT-authenticated — has own HMAC check) ---
-	fiberApp.Post("/webhooks/github", middleware.RateLimit(60, time.Minute, cfg.TrustProxy, cfg.ShutdownCh), cfg.WebhookHandler.FiberHandler())
+	fiberApp.Post("/webhooks/github", middleware.RateLimit(60, time.Minute, cfg.Tunnel, cfg.ShutdownCh), cfg.WebhookHandler.FiberHandler())
 
 	// --- Authenticated routes ---
 	// Auth middleware is applied inline per-route. Do NOT use Group("") with auth
@@ -157,8 +163,6 @@ func NewServer(cfg Config) *Server {
 
 	fiberApp.Get("/api/github/repos/:owner/:repo/branches", authMW, ghh.Branches)
 	fiberApp.Get("/api/github/repos/:owner/:repo/compose-files", authMW, ghh.ComposeFiles)
-
-	fiberApp.Post("/api/repos/:owner/:repo/status", authMW, ghh.SetCommitStatus)
 
 	fiberApp.Get("/api/projects", authMW, prjh.List)
 	fiberApp.Get("/api/projects/:id", authMW, prjh.Get)
@@ -190,7 +194,7 @@ func NewServer(cfg Config) *Server {
 
 // Start begins listening. Blocks until the context is cancelled or the server errors.
 func (s *Server) Start(ctx context.Context) error {
-	addr := fmt.Sprintf(":%d", s.port)
+	addr := net.JoinHostPort(s.host, strconv.Itoa(s.port))
 	s.log.Info("HTTP server starting", "addr", addr)
 
 	errC := make(chan error, 1)

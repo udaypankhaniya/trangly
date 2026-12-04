@@ -23,7 +23,7 @@ func NewGitHubHandler(ghAuthSvc *app.GitHubAuthService, baseURL string) *GitHubH
 // Returns the manifest JSON and the GitHub redirect URL.
 // The frontend must POST the manifest as a form field named "manifest" to the redirect URL.
 func (h *GitHubHandler) Manifest(c *fiber.Ctx) error {
-	ctx, cancel := requestCtx(c)
+	ctx, cancel := requestCtx()
 	defer cancel()
 
 	// Use configured base URL if provided; otherwise derive from the incoming request.
@@ -43,7 +43,7 @@ func (h *GitHubHandler) Manifest(c *fiber.Ctx) error {
 // Callback handles GET /api/github/callback.
 // Validates state token and exchanges code for app credentials.
 func (h *GitHubHandler) Callback(c *fiber.Ctx) error {
-	ctx, cancel := requestCtx(c)
+	ctx, cancel := requestCtx()
 	defer cancel()
 
 	code := c.Query("code")
@@ -62,7 +62,7 @@ func (h *GitHubHandler) Callback(c *fiber.Ctx) error {
 
 // Status handles GET /api/github/status.
 func (h *GitHubHandler) Status(c *fiber.Ctx) error {
-	ctx, cancel := requestCtx(c)
+	ctx, cancel := requestCtx()
 	defer cancel()
 
 	status, err := h.ghAuthSvc.GetStatus(ctx)
@@ -74,7 +74,7 @@ func (h *GitHubHandler) Status(c *fiber.Ctx) error {
 
 // Repos handles GET /api/github/repos.
 func (h *GitHubHandler) Repos(c *fiber.Ctx) error {
-	ctx, cancel := requestCtx(c)
+	ctx, cancel := requestCtx()
 	defer cancel()
 
 	repos, err := h.ghAuthSvc.ListRepos(ctx)
@@ -87,7 +87,7 @@ func (h *GitHubHandler) Repos(c *fiber.Ctx) error {
 // InstallURL handles GET /api/github/install-url.
 // Returns the URL to redirect users to GitHub's installation page.
 func (h *GitHubHandler) InstallURL(c *fiber.Ctx) error {
-	ctx, cancel := requestCtx(c)
+	ctx, cancel := requestCtx()
 	defer cancel()
 
 	url, err := h.ghAuthSvc.GetInstallURL(ctx)
@@ -101,7 +101,7 @@ func (h *GitHubHandler) InstallURL(c *fiber.Ctx) error {
 // Removes the GitHub integration from Trangly.
 // Query param ?remove_from_github=true will also delete the installation on GitHub.
 func (h *GitHubHandler) Disconnect(c *fiber.Ctx) error {
-	ctx, cancel := requestCtx(c)
+	ctx, cancel := requestCtx()
 	defer cancel()
 
 	removeFromGitHub := c.Query("remove_from_github") == "true"
@@ -118,13 +118,10 @@ var repoNamePattern = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 // branchNamePattern validates branch names: alphanumeric, '-', '_', '.', '/'.
 var branchNamePattern = regexp.MustCompile(`^[a-zA-Z0-9._\-/]+$`)
 
-// hexSHAPattern validates a commit SHA: 7-40 hex characters.
-var hexSHAPattern = regexp.MustCompile(`^[0-9a-fA-F]{7,40}$`)
-
 // Branches handles GET /api/github/repos/:owner/:repo/branches.
 // Returns the list of branches for a repository.
 func (h *GitHubHandler) Branches(c *fiber.Ctx) error {
-	ctx, cancel := requestCtx(c)
+	ctx, cancel := requestCtx()
 	defer cancel()
 
 	owner := c.Params("owner")
@@ -143,7 +140,7 @@ func (h *GitHubHandler) Branches(c *fiber.Ctx) error {
 // ComposeFiles handles GET /api/github/repos/:owner/:repo/compose-files.
 // Returns detected Docker Compose files at the repo root for the given ref.
 func (h *GitHubHandler) ComposeFiles(c *fiber.Ctx) error {
-	ctx, cancel := requestCtx(c)
+	ctx, cancel := requestCtx()
 	defer cancel()
 
 	owner := c.Params("owner")
@@ -165,43 +162,4 @@ func (h *GitHubHandler) ComposeFiles(c *fiber.Ctx) error {
 		files = []string{}
 	}
 	return respondJSON(c, fiber.StatusOK, fiber.Map{"files": files})
-}
-
-// SetCommitStatus handles POST /api/repos/:owner/:repo/status.
-// Sets a commit status on GitHub for the given repository and SHA.
-func (h *GitHubHandler) SetCommitStatus(c *fiber.Ctx) error {
-	ctx, cancel := requestCtx(c)
-	defer cancel()
-
-	owner := c.Params("owner")
-	repo := c.Params("repo")
-
-	if !repoNamePattern.MatchString(owner) || !repoNamePattern.MatchString(repo) {
-		return respondError(c, fiber.StatusBadRequest, "invalid owner or repo name")
-	}
-	repoFullName := owner + "/" + repo
-
-	var body struct {
-		SHA         string `json:"sha"`
-		State       string `json:"state"`
-		Description string `json:"description"`
-	}
-	if err := c.BodyParser(&body); err != nil {
-		return respondError(c, fiber.StatusBadRequest, "invalid request body")
-	}
-
-	if !hexSHAPattern.MatchString(body.SHA) {
-		return respondError(c, fiber.StatusBadRequest, "sha must be a 7-40 character hex string")
-	}
-
-	validStates := map[string]bool{"pending": true, "success": true, "failure": true, "error": true}
-	if !validStates[body.State] {
-		return respondError(c, fiber.StatusBadRequest, "state must be one of: pending, success, failure, error")
-	}
-
-	if err := h.ghAuthSvc.SetCommitStatus(ctx, repoFullName, body.SHA, body.State, body.Description); err != nil {
-		return respondError(c, fiber.StatusInternalServerError, "failed to set commit status: "+err.Error())
-	}
-
-	return respondJSON(c, fiber.StatusOK, fiber.Map{"status": "created"})
 }

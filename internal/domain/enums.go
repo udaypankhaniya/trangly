@@ -1,5 +1,3 @@
-// Package domain contains pure business models with zero external dependencies.
-// Nothing in this package may import from infra, app, or any external library.
 package domain
 
 // Job status constants. These are the ONLY place status string values are defined.
@@ -18,7 +16,6 @@ const (
 // EstimateSource constants indicate how a job's RAM estimate was derived.
 const (
 	EstimateSourceBootstrap = "bootstrap" // first-deploy fallback: memLimit+150MB or 300MB
-	EstimateSourceAdaptive  = "adaptive"  // avg of last 3 runtime steady-state RSS × 1.20
 )
 
 // HoldReason constants describe why a job was placed in the held state.
@@ -31,14 +28,6 @@ const (
 	HealthModeHTTP = "http"
 	HealthModeTCP  = "tcp"
 	HealthModeNone = "none"
-)
-
-// CheckStatus constants for preflight check results.
-const (
-	CheckStatusOK   = "ok"
-	CheckStatusFail = "fail"
-	CheckStatusWarn = "warn"
-	CheckStatusSkip = "skip"
 )
 
 // DeployMode constants define how a project is deployed.

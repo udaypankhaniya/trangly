@@ -11,11 +11,17 @@ import (
 	"github.com/udaypankhaniya/trangly/internal/domain"
 )
 
+// shaImageTag returns the "<slug>:sha-<short>" tag BuildStage gives a build.
+// CleanupStage uses the same tag to find the image it must keep.
+func shaImageTag(projectSlug string, job *domain.DeployJob) string {
+	return fmt.Sprintf("%s:sha-%s", projectSlug, job.ShortSHA())
+}
+
 // BuildStage runs `docker compose build` in the workspace directory.
 // The resulting images are named by Docker Compose's convention.
 func (p *Pipeline) BuildStage(ctx context.Context, job *domain.DeployJob, projectSlug string, logW io.Writer) error {
 	workspaceDir := p.WorkspaceDir(job)
-	imageTag := fmt.Sprintf("%s:sha-%s", projectSlug, job.ShortSHA())
+	imageTag := shaImageTag(projectSlug, job)
 
 	logger := p.Log.With("stage", "build", "job_id", job.ID, "sha", job.ShortSHA())
 	logger.InfoContext(ctx, "starting build", "workspace", workspaceDir, "image_tag", imageTag)
@@ -27,7 +33,6 @@ func (p *Pipeline) BuildStage(ctx context.Context, job *domain.DeployJob, projec
 	cmd.Stdout = logW
 	cmd.Stderr = logW
 	cmd.Env = composeEnv(projectSlug, "DOCKER_BUILDKIT=1")
-	cmd.Cancel = func() error { return cmd.Process.Kill() }
 
 	if err := cmd.Run(); err != nil {
 		fmt.Fprintf(logW, "[build] ERROR: docker compose build failed: %v\n", err)

@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
+	"strings"
 	"time"
 )
 
@@ -21,26 +21,9 @@ var httpClient = &http.Client{
 // maxErrorBody is the maximum bytes read from error response bodies.
 const maxErrorBody = 1024
 
-// newAPIError creates an APIError from an HTTP response, parsing Retry-After for 429 responses.
+// newAPIError creates an APIError from an HTTP response and its (truncated) body.
 func newAPIError(resp *http.Response, body []byte) *APIError {
-	e := &APIError{Status: resp.StatusCode, Body: string(body)}
-	if resp.StatusCode == http.StatusTooManyRequests {
-		e.RetryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
-	}
-	return e
-}
-
-// parseRetryAfter parses the Retry-After header value as seconds.
-// Returns 0 on empty or unparseable values.
-func parseRetryAfter(val string) time.Duration {
-	if val == "" {
-		return 0
-	}
-	secs, err := strconv.Atoi(val)
-	if err != nil || secs <= 0 {
-		return 0
-	}
-	return time.Duration(secs) * time.Second
+	return &APIError{Status: resp.StatusCode, Body: string(body)}
 }
 
 // AppCredentials holds the result of the App Manifest conversion exchange.
@@ -135,65 +118,14 @@ func ListRepos(ctx context.Context, token string) ([]Repo, error) {
 	return all, nil
 }
 
-// nextPageURL extracts the URL for rel="next" from a GitHub Link header.
+// nextPageURL extracts the URL for rel="next" from a GitHub Link header, e.g.
+// <https://api.github.com/...&page=2>; rel="next", <https://...&page=5>; rel="last".
 // Returns "" if there is no next page.
 func nextPageURL(link string) string {
-	if link == "" {
-		return ""
-	}
-	// Link header format: <URL>; rel="next", <URL>; rel="last"
-	for _, part := range splitLink(link) {
-		if hasRel(part, "next") {
-			return extractURL(part)
-		}
-	}
-	return ""
-}
-
-// splitLink splits a Link header by commas, respecting angle brackets.
-func splitLink(s string) []string {
-	var parts []string
-	start := 0
-	inBracket := false
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '<':
-			inBracket = true
-		case '>':
-			inBracket = false
-		case ',':
-			if !inBracket {
-				parts = append(parts, s[start:i])
-				start = i + 1
-			}
-		}
-	}
-	if start < len(s) {
-		parts = append(parts, s[start:])
-	}
-	return parts
-}
-
-// hasRel checks if a link part contains rel="name".
-func hasRel(part, name string) bool {
-	// Look for: rel="name"
-	target := `rel="` + name + `"`
-	for i := 0; i <= len(part)-len(target); i++ {
-		if part[i:i+len(target)] == target {
-			return true
-		}
-	}
-	return false
-}
-
-// extractURL extracts the URL from a link part like `<https://...>; rel="next"`.
-func extractURL(part string) string {
-	start := -1
-	for i, c := range part {
-		if c == '<' {
-			start = i + 1
-		} else if c == '>' && start >= 0 {
-			return part[start:i]
+	for _, part := range strings.Split(link, ",") {
+		target, params, found := strings.Cut(part, ";")
+		if found && strings.Contains(params, `rel="next"`) {
+			return strings.Trim(strings.TrimSpace(target), "<>")
 		}
 	}
 	return ""

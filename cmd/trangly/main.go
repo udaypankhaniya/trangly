@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -38,6 +39,8 @@ func rootCmd() *cobra.Command {
 		dataDir string
 		port    int
 		baseURL string
+		tunnel  string
+		listen  string
 	)
 
 	root := &cobra.Command{
@@ -46,22 +49,23 @@ func rootCmd() *cobra.Command {
 		// Default action when invoked with no subcommand is to run the server.
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runServe(dataDir, port, baseURL)
+			return runServe(dataDir, port, baseURL, tunnel, listen)
 		},
 	}
 
 	root.PersistentFlags().StringVar(&dataDir, "data-dir", version.AppDataDir, "data directory for DB, keys, and logs")
 	root.PersistentFlags().IntVar(&port, "port", version.AppPort, "TCP port to listen on")
 	root.PersistentFlags().StringVar(&baseURL, "base-url", "", "public base URL (e.g. https://yourserver.example.com) used by the GitHub App manifest")
+	root.PersistentFlags().StringVar(&tunnel, "tunnel", "", "tunnel in front of this server: none, cloudflare, ngrok")
+	root.PersistentFlags().StringVar(&listen, "listen", "", "host/IP to listen on (default: all interfaces, or 127.0.0.1 with --tunnel; tunnel visitor IPs are only trusted from 127.0.0.1)")
 
-	root.AddCommand(startCmd(&dataDir, &port, &baseURL))
-	root.AddCommand(serveCmd(&dataDir, &port, &baseURL))
+	root.AddCommand(startCmd(&dataDir, &port, &baseURL, &tunnel, &listen))
 	root.AddCommand(versionCmd())
-	root.AddCommand(checkCmd())
+	root.AddCommand(checkCmd(&dataDir, &port, &baseURL, &tunnel))
 	root.AddCommand(setupCmd(&dataDir))
 	root.AddCommand(updatePEMCmd(&dataDir))
 	root.AddCommand(resetCmd(&dataDir))
-	root.AddCommand(installCmd(&dataDir, &port, &baseURL))
+	root.AddCommand(installCmd(&dataDir, &port, &baseURL, &tunnel, &listen))
 	root.AddCommand(stopCmd())
 	root.AddCommand(uninstallCmd())
 	root.AddCommand(statusCmd())
@@ -70,24 +74,14 @@ func rootCmd() *cobra.Command {
 	return root
 }
 
-func startCmd(dataDir *string, port *int, baseURL *string) *cobra.Command {
+func startCmd(dataDir *string, port *int, baseURL, tunnel, listen *string) *cobra.Command {
 	return &cobra.Command{
 		Use:          "start",
+		Aliases:      []string{"serve"},
 		Short:        "Start the " + version.AppName + " server",
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runServe(*dataDir, *port, *baseURL)
-		},
-	}
-}
-
-func serveCmd(dataDir *string, port *int, baseURL *string) *cobra.Command {
-	return &cobra.Command{
-		Use:          "serve",
-		Short:        "Start the " + version.AppName + " server (alias for start)",
-		SilenceUsage: true,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return runServe(*dataDir, *port, *baseURL)
+			return runServe(*dataDir, *port, *baseURL, *tunnel, *listen)
 		},
 	}
 }
@@ -102,16 +96,24 @@ func versionCmd() *cobra.Command {
 	}
 }
 
-func runServe(dataDir string, port int, baseURL string) error {
+func runServe(dataDir string, port int, baseURL, tunnel, listen string) error {
 	// version.String() is printed exactly once at process start.
 	fmt.Println(version.String())
 
-	cfg, err := config.Load(dataDir, port)
+	// Settings saved by `trangly setup` fill in any flag not given.
+	s, err := resolveSettings(config.ExpandHome(dataDir), port, baseURL, tunnel)
+	if err != nil {
+		return err
+	}
+
+	cfg, err := config.Load(dataDir, s.Port)
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
+	cfg.Tunnel = s.Tunnel
+	cfg.ListenHost = config.ListenHost(s.Tunnel, listen)
 
-	return bootstrap.NewApp(cfg, baseURL).Run()
+	return bootstrap.NewApp(cfg, s.BaseURL).Run()
 }
 
 // setupCmd interactively collects name, email, and password then creates the
@@ -131,17 +133,113 @@ func runSetup(dataDir string) error {
 	fmt.Println(version.String())
 	fmt.Println()
 	fmt.Println("=== " + version.AppName + " First-Run Setup ===")
-	fmt.Println("This creates your admin login. Run once before starting the server.")
+	fmt.Println("This creates your admin login and saves how the server is reached.")
 	fmt.Println()
 
 	reader := bufio.NewReader(os.Stdin)
 
+	cfg, err := config.Load(dataDir, version.AppPort)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+
+	// An existing install re-runs setup to change network settings, so the
+	// admin prompts are skipped when an admin account already exists.
+	adminExists, err := bootstrap.AdminExists(cfg)
+	if err != nil {
+		return err
+	}
+	var username, email, password string
+	if adminExists {
+		fmt.Println("  Admin account already exists — only the network settings will be updated.")
+	} else {
+		username, email, password, err = promptAdmin(reader)
+		if err != nil {
+			return err
+		}
+	}
+
+	// --- how the server is reached (retry until 1-3) ---
+	fmt.Println()
+	var tunnelMode config.TunnelMode
+	for {
+		v, err := prompt(reader, "How will people reach "+version.AppName+"? [1] public IP / domain  [2] Cloudflare Tunnel  [3] ngrok")
+		if err != nil {
+			return err
+		}
+		choice := strings.TrimSpace(v)
+		if choice == "1" {
+			tunnelMode = config.TunnelNone
+			break
+		} else if choice == "2" {
+			tunnelMode = config.TunnelCloudflare
+			break
+		} else if choice == "3" {
+			tunnelMode = config.TunnelNgrok
+			break
+		}
+		fmt.Println("  Please enter 1, 2 or 3.")
+	}
+
+	// --- public URL (retry until valid) ---
+	urlLabel := fmt.Sprintf("Public URL (optional, e.g. http://203.0.113.5:%d)", version.AppPort)
+	if tunnelMode.IsTunnel() {
+		urlLabel = "Public URL of your tunnel (https://...)"
+	}
+	var publicURL string
+	for {
+		v, err := prompt(reader, urlLabel)
+		if err != nil {
+			return err
+		}
+		valid, err := validatePublicURL(v, tunnelMode)
+		if err != nil {
+			fmt.Printf("  %v. Please try again.\n", err)
+			continue
+		}
+		publicURL = valid
+		break
+	}
+
+	if !adminExists {
+		if err := bootstrap.SetupAdmin(cfg, username, email, password); err != nil {
+			return err
+		}
+	}
+
+	conf := setupConf{Port: cfg.Port, BaseURL: publicURL, Tunnel: string(tunnelMode)}
+	if err := saveSetupConf(cfg.DataDir, conf); err != nil {
+		return fmt.Errorf("save setup.conf: %w", err)
+	}
+
+	fmt.Println()
+	if !adminExists {
+		cprintf(colorGreen, "  ✓ Admin account created.\n")
+		fmt.Printf("    Username : %s\n", username)
+		fmt.Printf("    Email    : %s\n", email)
+	}
+	cprintf(colorGreen, "  ✓ Network settings saved.\n")
+	fmt.Printf("    Tunnel   : %s\n", tunnelMode)
+	if publicURL != "" {
+		fmt.Printf("    URL      : %s\n", publicURL)
+	}
+	if tunnelMode.IsTunnel() {
+		fmt.Printf("    Point your tunnel at http://127.0.0.1:%d, then run: %s check\n", cfg.Port, version.AppBinary)
+	}
+	fmt.Println()
+	cprintf(colorGreen, "  Next step: sudo %s install\n", version.AppBinary)
+	fmt.Println()
+	return nil
+}
+
+// promptAdmin asks for the admin username, email and password, retrying
+// each until it is valid.
+func promptAdmin(reader *bufio.Reader) (username, email, password string, err error) {
 	// --- username (retry until non-empty) ---
-	var username string
 	for {
 		v, err := prompt(reader, "Admin username")
 		if err != nil {
-			return err
+			return "", "", "", err
 		}
 		if strings.TrimSpace(v) == "" {
 			fmt.Println("  Username cannot be empty. Please try again.")
@@ -152,11 +250,10 @@ func runSetup(dataDir string) error {
 	}
 
 	// --- email (retry until non-empty) ---
-	var email string
 	for {
 		v, err := prompt(reader, "Admin email")
 		if err != nil {
-			return err
+			return "", "", "", err
 		}
 		if strings.TrimSpace(v) == "" {
 			fmt.Println("  Email cannot be empty. Please try again.")
@@ -167,11 +264,10 @@ func runSetup(dataDir string) error {
 	}
 
 	// --- password + confirm (retry until valid and matching) ---
-	var password string
 	for {
 		pwd, err := promptPassword("Password (min 8 chars)")
 		if err != nil {
-			return err
+			return "", "", "", err
 		}
 		if len(pwd) < 8 {
 			fmt.Println("  Password must be at least 8 characters. Please try again.")
@@ -179,7 +275,7 @@ func runSetup(dataDir string) error {
 		}
 		confirm, err := promptPassword("Confirm password")
 		if err != nil {
-			return err
+			return "", "", "", err
 		}
 		if pwd != confirm {
 			fmt.Println("  Passwords do not match. Please try again.")
@@ -189,25 +285,7 @@ func runSetup(dataDir string) error {
 		break
 	}
 
-	cfg, err := config.Load(dataDir, version.AppPort)
-	if err != nil {
-		return fmt.Errorf("load config: %w", err)
-	}
-
-	if err := bootstrap.SetupAdmin(cfg, username, email, password); err != nil {
-		return err
-	}
-
-	fmt.Println()
-	cprintf(colorGreen, "  ✓ Admin account created.\n")
-	fmt.Printf("    Username : %s\n", username)
-	fmt.Printf("    Email    : %s\n", email)
-	fmt.Println()
-	fmt.Println("  Port and public URL are configured via the web UI after you start the server.")
-	fmt.Println()
-	cprintf(colorGreen, "  Next step: sudo %s install\n", version.AppBinary)
-	fmt.Println()
-	return nil
+	return username, email, password, nil
 }
 
 func updatePEMCmd(dataDir *string) *cobra.Command {
@@ -348,18 +426,21 @@ func removeContents(dir string) error {
 
 const systemdUnitPath = "/etc/systemd/system/" + version.AppSlug + ".service"
 
-func installCmd(dataDir *string, port *int, baseURL *string) *cobra.Command {
+func installCmd(dataDir *string, port *int, baseURL, tunnel, listen *string) *cobra.Command {
 	return &cobra.Command{
 		Use:          "install",
 		Short:        "Install " + version.AppName + " as a background service (systemd on Linux, NSSM guide on Windows)",
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runInstall(*dataDir, *port, *baseURL)
+			dataDirSet := cmd.Flags().Changed("data-dir")
+			return runInstall(*dataDir, dataDirSet, *port, *baseURL, *tunnel, *listen)
 		},
 	}
 }
 
-func runInstall(dataDir string, port int, baseURL string) error {
+// runInstall installs the service. dataDirSet is true when --data-dir was
+// given explicitly; only then may it differ from an already-installed unit's.
+func runInstall(dataDir string, dataDirSet bool, port int, baseURL, tunnel, listen string) error {
 	binPath, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("resolve executable path: %w", err)
@@ -370,45 +451,67 @@ func runInstall(dataDir string, port int, baseURL string) error {
 	}
 
 	// Resolve data dir to absolute path so systemd service works regardless of cwd.
-	if dataDir == "" || dataDir == version.AppDataDir {
+	if dataDir == "" {
 		dataDir = version.AppDataDir
 	}
-	absDataDir := expandHome(dataDir)
-	absDataDir, _ = filepath.Abs(absDataDir)
+	absDataDir, err := filepath.Abs(config.ExpandHome(dataDir))
+	if err != nil {
+		return fmt.Errorf("resolve data dir: %w", err)
+	}
+
+	// Never silently move an existing service to another data directory.
+	if !dataDirSet {
+		unit, err := os.ReadFile(systemdUnitPath)
+		if err == nil {
+			if err := dataDirConflict(string(unit), absDataDir); err != nil {
+				return err
+			}
+		}
+	}
 
 	// Load setup.conf written by `trangly setup` as fallback for any flags not explicitly set.
-	confPort, confURL := loadSetupConf(absDataDir)
-	if port == version.AppPort && confPort > 0 {
-		port = confPort
-	}
-	if baseURL == "" && confURL != "" {
-		baseURL = confURL
-	}
-
-	if port == 0 {
-		port = version.AppPort
+	s, err := resolveSettings(absDataDir, port, baseURL, tunnel)
+	if err != nil {
+		return err
 	}
 
 	switch runtime.GOOS {
 	case "linux":
-		return installLinuxService(binPath, absDataDir, port, baseURL)
+		return installLinuxService(binPath, absDataDir, s.Port, s.BaseURL, s.Tunnel, listen)
 	case "windows":
-		return installWindowsGuide(binPath, absDataDir, port, baseURL)
+		return installWindowsGuide(binPath, absDataDir, s.Port, s.BaseURL, s.Tunnel, listen)
 	default:
 		return fmt.Errorf("unsupported OS %q — install is supported on linux and windows", runtime.GOOS)
 	}
 }
 
-func installLinuxService(binPath, dataDir string, port int, baseURL string) error {
+// buildExecStart returns the systemd ExecStart command line for the service.
+func buildExecStart(binPath, dataDir string, port int, baseURL string, tunnel config.TunnelMode, listen string) string {
+	return binPath + " " + serveArgs(dataDir, port, baseURL, tunnel, listen)
+}
+
+// serveArgs returns the `start` arguments a service runs the binary with.
+func serveArgs(dataDir string, port int, baseURL string, tunnel config.TunnelMode, listen string) string {
+	args := fmt.Sprintf("start --data-dir %s --port %d", dataDir, port)
+	if baseURL != "" {
+		args += " --base-url " + baseURL
+	}
+	if tunnel.IsTunnel() {
+		args += " --tunnel " + string(tunnel)
+	}
+	if listen != "" {
+		args += " --listen " + listen
+	}
+	return args
+}
+
+func installLinuxService(binPath, dataDir string, port int, baseURL string, tunnel config.TunnelMode, listen string) error {
 	// Check if running as root
 	if os.Getuid() != 0 {
 		return fmt.Errorf("the install command must be run as root (try: sudo %s install)", version.AppBinary)
 	}
 
-	execStart := fmt.Sprintf("%s start --data-dir %s --port %d", binPath, dataDir, port)
-	if baseURL != "" {
-		execStart += " --base-url " + baseURL
-	}
+	execStart := buildExecStart(binPath, dataDir, port, baseURL, tunnel, listen)
 
 	unit := fmt.Sprintf(`[Unit]
 Description=%s — %s
@@ -459,18 +562,15 @@ WantedBy=multi-user.target
 	return nil
 }
 
-func installWindowsGuide(binPath, dataDir string, port int, baseURL string) error {
-	serveArgs := fmt.Sprintf("start --data-dir %s --port %d", dataDir, port)
-	if baseURL != "" {
-		serveArgs += " --base-url " + baseURL
-	}
+func installWindowsGuide(binPath, dataDir string, port int, baseURL string, tunnel config.TunnelMode, listen string) error {
+	args := serveArgs(dataDir, port, baseURL, tunnel, listen)
 
 	fmt.Println("To run " + version.AppName + " as a Windows service, use NSSM (https://nssm.cc):")
 	fmt.Println()
 	fmt.Println("  1. Download NSSM from https://nssm.cc/download")
 	fmt.Println("  2. Run the following commands in an elevated (Administrator) terminal:")
 	fmt.Println()
-	fmt.Printf("     nssm install %s \"%s\" %s\n", version.AppSlug, binPath, serveArgs)
+	fmt.Printf("     nssm install %s \"%s\" %s\n", version.AppSlug, binPath, args)
 	fmt.Printf("     nssm set %s Description \"%s\"\n", version.AppSlug, version.AppDescription)
 	fmt.Printf("     nssm start %s\n", version.AppSlug)
 	fmt.Println()
@@ -541,8 +641,8 @@ func uninstallLinuxService() error {
 	fmt.Println()
 	cprintf(colorGreen, "  ✓ %s uninstalled completely.\n", version.AppName)
 	fmt.Println()
-	fmt.Println("  Your data is kept at ~/.trangly — remove it manually if you want a clean slate:")
-	fmt.Printf("  rm -rf ~/.trangly\n")
+	fmt.Println("  Your data is kept at " + version.AppDataDir + " — remove it manually if you want a clean slate:")
+	fmt.Printf("  rm -rf %s\n", version.AppDataDir)
 	fmt.Println()
 	return nil
 }
@@ -656,7 +756,7 @@ func printCheckRow(r system.CheckResult) {
 
 // ── check command ──────────────────────────────────────────────────────────────
 
-func checkCmd() *cobra.Command {
+func checkCmd(dataDir *string, port *int, baseURL, tunnel *string) *cobra.Command {
 	return &cobra.Command{
 		Use:          "check",
 		Aliases:      []string{"doctor", "preflight"},
@@ -664,20 +764,32 @@ func checkCmd() *cobra.Command {
 		Long:         "Run all preflight checks and show what is ready, missing, or needs attention.\nFix any failures shown, then re-run: trangly check",
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runCheck()
+			return runCheck(*dataDir, *port, *baseURL, *tunnel)
 		},
 	}
 }
 
-func runCheck() error {
+func runCheck(dataDir string, port int, baseURL, tunnel string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+
+	// The public URL and tunnel (flags, else saved by `trangly setup`) decide
+	// how reachability is checked.
+	s, err := resolveSettings(config.ExpandHome(dataDir), port, baseURL, tunnel)
+	if err != nil {
+		return err
+	}
 
 	printBanner("System Requirements Check")
 	fmt.Println("  Checking requirements...")
 	fmt.Println()
 
-	results := system.RunChecks(ctx)
+	results := system.RunChecks(ctx, system.CheckOptions{
+		PublicURL:      s.BaseURL,
+		Tunnel:         s.Tunnel,
+		Port:           s.Port,
+		ProbePublicURL: true,
+	})
 
 	var failures, warnings []system.CheckResult
 	for _, r := range results {
@@ -727,9 +839,9 @@ func runCheck() error {
 	fmt.Println()
 
 	ip := detectPublicIP(5 * time.Second)
-	urlHint := fmt.Sprintf("http://YOUR-SERVER-IP:%d", version.AppPort)
+	urlHint := fmt.Sprintf("http://YOUR-SERVER-IP:%d", s.Port)
 	if ip != "" {
-		urlHint = fmt.Sprintf("http://%s:%d", ip, version.AppPort)
+		urlHint = fmt.Sprintf("http://%s:%d", ip, s.Port)
 	}
 
 	cprintf(colorBold, "  Next steps:\n")
@@ -801,22 +913,66 @@ func detectPublicIP(timeout time.Duration) string {
 	return strings.TrimSpace(string(b))
 }
 
-// saveSetupConf writes port and public URL to {dataDir}/setup.conf (0600).
-// Called by `trangly setup`; read by `trangly install`.
-func saveSetupConf(dataDir string, port int, baseURL string) error {
+// validatePublicURL checks the public URL entered during setup and strips a
+// trailing "/". A tunnel URL is required and must be https; without a tunnel
+// the URL is optional and may be http or https.
+func validatePublicURL(raw string, tunnel config.TunnelMode) (string, error) {
+	value := strings.TrimRight(strings.TrimSpace(raw), "/")
+	isTunnel := tunnel.IsTunnel()
+
+	if value == "" {
+		if isTunnel {
+			return "", fmt.Errorf("a public URL is required with a tunnel")
+		}
+		return "", nil
+	}
+
+	if isTunnel {
+		if !strings.HasPrefix(value, "https://") {
+			return "", fmt.Errorf("a tunnel URL must start with https://")
+		}
+	} else {
+		if !strings.HasPrefix(value, "http://") && !strings.HasPrefix(value, "https://") {
+			return "", fmt.Errorf("the URL must start with http:// or https://")
+		}
+	}
+
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Host == "" {
+		return "", fmt.Errorf("%q is not a valid URL", value)
+	}
+	// The URL is also the CORS origin, which may not have a path, query or
+	// fragment (Fiber refuses to start with one).
+	if parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", fmt.Errorf("%q must be just scheme and host, e.g. https://deploy.example.com", value)
+	}
+	return value, nil
+}
+
+// setupConf holds the settings `trangly setup` saves to {dataDir}/setup.conf.
+type setupConf struct {
+	Port    int
+	BaseURL string
+	Tunnel  string
+}
+
+// saveSetupConf writes conf to {dataDir}/setup.conf (0600).
+// Called by `trangly setup`; read by `trangly start`, `install` and `check`.
+func saveSetupConf(dataDir string, conf setupConf) error {
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return err
 	}
-	contents := fmt.Sprintf("PORT=%d\nBASE_URL=%s\n", port, baseURL)
+	contents := fmt.Sprintf("PORT=%d\nBASE_URL=%s\nTUNNEL=%s\n", conf.Port, conf.BaseURL, conf.Tunnel)
 	return os.WriteFile(filepath.Join(dataDir, "setup.conf"), []byte(contents), 0600)
 }
 
-// loadSetupConf reads port and public URL from {dataDir}/setup.conf.
+// loadSetupConf reads {dataDir}/setup.conf.
 // Returns zero values silently if the file doesn't exist or can't be parsed.
-func loadSetupConf(dataDir string) (port int, baseURL string) {
+func loadSetupConf(dataDir string) setupConf {
+	var conf setupConf
 	data, err := os.ReadFile(filepath.Join(dataDir, "setup.conf"))
 	if err != nil {
-		return 0, ""
+		return conf
 	}
 	for _, line := range strings.Split(string(data), "\n") {
 		parts := strings.SplitN(strings.TrimSpace(line), "=", 2)
@@ -826,25 +982,82 @@ func loadSetupConf(dataDir string) (port int, baseURL string) {
 		switch parts[0] {
 		case "PORT":
 			if p, err := strconv.Atoi(parts[1]); err == nil && p > 0 {
-				port = p
+				conf.Port = p
 			}
 		case "BASE_URL":
-			baseURL = parts[1]
+			conf.BaseURL = parts[1]
+		case "TUNNEL":
+			conf.Tunnel = parts[1]
 		}
 	}
-	return
+	return conf
 }
 
-// expandHome replaces a leading "~" with the user's home directory.
-func expandHome(path string) string {
-	if !strings.HasPrefix(path, "~") {
-		return path
+// settings are the network settings a command runs with, after flags and
+// setup.conf have been combined and checked.
+type settings struct {
+	BaseURL string
+	Tunnel  config.TunnelMode
+	Port    int
+}
+
+// resolveSettings combines the --port, --base-url and --tunnel flags with the
+// values `trangly setup` saved in {dataDir}/setup.conf (flags win; --port
+// counts as given when it differs from the default), then validates them, so
+// start, install and check all use the same values.
+func resolveSettings(dataDir string, port int, baseURL, tunnel string) (settings, error) {
+	conf := loadSetupConf(dataDir)
+	if port == version.AppPort && conf.Port > 0 {
+		port = conf.Port
 	}
-	home, err := os.UserHomeDir()
+	if port == 0 {
+		port = version.AppPort
+	}
+	if baseURL == "" {
+		baseURL = conf.BaseURL
+	}
+	if tunnel == "" {
+		tunnel = conf.Tunnel
+	}
+
+	tunnelMode, err := config.ParseTunnelMode(tunnel)
 	if err != nil {
-		return path
+		return settings{}, err
 	}
-	return filepath.Join(home, path[1:])
+	validURL, err := validatePublicURL(baseURL, tunnelMode)
+	if err != nil {
+		return settings{}, fmt.Errorf("public URL: %w", err)
+	}
+
+	return settings{BaseURL: validURL, Tunnel: tunnelMode, Port: port}, nil
+}
+
+// dataDirConflict returns an error when an installed systemd unit already
+// runs with a different --data-dir than newDir. Reinstalling must not
+// silently move the service to another directory, which would make its
+// projects and GitHub App appear to vanish.
+func dataDirConflict(unit, newDir string) error {
+	for _, line := range strings.Split(unit, "\n") {
+		if !strings.HasPrefix(line, "ExecStart=") {
+			continue
+		}
+		fields := strings.Fields(line)
+		for i := 0; i < len(fields)-1; i++ {
+			if fields[i] != "--data-dir" {
+				continue
+			}
+			existing := fields[i+1]
+			if existing != newDir {
+				return fmt.Errorf(
+					"the installed service uses data dir %s, but this install would use %s; "+
+						"re-run with --data-dir %s to keep the existing data, or --data-dir %s to switch",
+					existing, newDir, existing, newDir,
+				)
+			}
+			return nil
+		}
+	}
+	return nil
 }
 
 func prompt(r *bufio.Reader, label string) (string, error) {

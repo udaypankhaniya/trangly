@@ -3,7 +3,9 @@ package app
 import (
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -18,9 +20,8 @@ import (
 // AuthService handles admin login, JWT issuance, and token validation.
 // There is exactly one admin in Trangly v1.0.
 type AuthService struct {
-	db        *db.DB
-	masterKey []byte
-	log       *slog.Logger
+	db  *db.DB
+	log *slog.Logger
 }
 
 // Claims holds the verified payload of a Trangly JWT.
@@ -31,13 +32,11 @@ type Claims struct {
 	ExpireAt time.Time
 }
 
-// NewAuthService creates an AuthService. masterKey is the 32-byte AES key used to
-// store the JWT secret — it is NOT stored in the service; only the derived HMAC key is held.
-func NewAuthService(database *db.DB, masterKey []byte) (*AuthService, error) {
+// NewAuthService creates an AuthService and seeds the JWT signing secret on first run.
+func NewAuthService(database *db.DB) (*AuthService, error) {
 	svc := &AuthService{
-		db:        database,
-		masterKey: masterKey,
-		log:       slog.Default().With("service", "auth"),
+		db:  database,
+		log: slog.Default().With("service", "auth"),
 	}
 	// Ensure a JWT secret is present; seed one on first run.
 	if _, err := database.GetJWTSecret(); errors.Is(err, db.ErrNotFound) {
@@ -84,7 +83,7 @@ func (s *AuthService) Login(username, password string) (string, error) {
 	user, err := s.db.GetUserByUsername(username)
 	if errors.Is(err, db.ErrNotFound) {
 		// Always do the hash comparison even on not-found to prevent timing attacks.
-		bcryptCompare("$2a$12$notarealhashjustpadding", password) //nolint:errcheck
+		bcryptCompare(dummyHash(), password) //nolint:errcheck
 		return "", ErrUnauthorized
 	}
 	if err != nil {
@@ -99,11 +98,6 @@ func (s *AuthService) Login(username, password string) (string, error) {
 	}
 	s.log.Info("user logged in", "username", username)
 	return token, nil
-}
-
-// ValidateToken parses and verifies a JWT, returning the decoded claims.
-func (s *AuthService) ValidateToken(tokenStr string) (*Claims, error) {
-	return s.verifyJWT(tokenStr)
 }
 
 // ErrUnauthorized is returned when login credentials are invalid or the current
@@ -144,14 +138,15 @@ func (s *AuthService) signJWT(userID, username string) (string, error) {
 	signingInput := header + "." + payload
 	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte(signingInput))
-	sig := encodeBase64URL(mac.Sum(nil))
+	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 
 	return signingInput + "." + sig, nil
 }
 
-func (s *AuthService) verifyJWT(tokenStr string) (*Claims, error) {
-	parts := splitDot(tokenStr, 3)
-	if parts == nil {
+// ValidateToken parses and verifies a JWT, returning the decoded claims.
+func (s *AuthService) ValidateToken(tokenStr string) (*Claims, error) {
+	parts := strings.Split(tokenStr, ".")
+	if len(parts) != 3 {
 		return nil, errors.New("auth: malformed token")
 	}
 	key, err := s.jwtKey()
@@ -164,7 +159,7 @@ func (s *AuthService) verifyJWT(tokenStr string) (*Claims, error) {
 	mac.Write([]byte(signingInput))
 	expected := mac.Sum(nil)
 
-	sig, err := decodeBase64URL(parts[2])
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
 		return nil, errors.New("auth: malformed token signature")
 	}
@@ -172,12 +167,12 @@ func (s *AuthService) verifyJWT(tokenStr string) (*Claims, error) {
 		return nil, errors.New("auth: invalid token signature")
 	}
 
-	claimsData, err := decodeBase64URL(parts[1])
+	claimsData, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
 		return nil, errors.New("auth: malformed token payload")
 	}
-	m, err := parseJSONMap(claimsData)
-	if err != nil {
+	var m map[string]any
+	if err := json.Unmarshal(claimsData, &m); err != nil {
 		return nil, errors.New("auth: malformed token claims")
 	}
 
@@ -192,9 +187,11 @@ func (s *AuthService) verifyJWT(tokenStr string) (*Claims, error) {
 		return nil, errors.New("auth: invalid token issuer")
 	}
 
+	userID, _ := m["sub"].(string)
+	username, _ := m["username"].(string)
 	return &Claims{
-		UserID:   stringVal(m, "sub"),
-		Username: stringVal(m, "username"),
+		UserID:   userID,
+		Username: username,
 		IssuedAt: time.Unix(int64(iat), 0),
 		ExpireAt: time.Unix(int64(exp), 0),
 	}, nil

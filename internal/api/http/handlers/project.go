@@ -72,7 +72,7 @@ func (h *ProjectHandler) List(c *fiber.Ctx) error {
 
 // Create handles POST /api/projects.
 func (h *ProjectHandler) Create(c *fiber.Ctx) error {
-	ctx, cancel := requestCtx(c)
+	ctx, cancel := requestCtx()
 	defer cancel()
 
 	var req struct {

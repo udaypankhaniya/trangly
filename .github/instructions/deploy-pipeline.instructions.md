@@ -20,7 +20,7 @@ Old prod container **stays running and untouched** through phases 1–3. Only SW
 | 2. BUILD | `building` | `deploy/build.go` | `docker compose build` via `exec.CommandContext` + `cmd.Cancel` |
 | 3. HEALTH CHECK | `health_check` | `deploy/healthcheck.go` | Validate compose config; auto-detect mode; native HC post-swap |
 | 4. SWAP | `swapping` | `deploy/swap.go` | `compose down --timeout 30` + `compose up -d --timeout 120`; `cmd.Cancel = kill` |
-| 5. CLEANUP | → `success` | `deploy/cleanup.go` | Remove workspace dir; prune dangling images; update DB; emit SSE |
+| 5. CLEANUP | → `success` | `deploy/cleanup.go` | Remove workspace dir; on success remove older `<slug>:sha-*` images; prune dangling images; prune build cache unused for 7 days; update DB; emit SSE |
 
 ### Hot-Swap Mode (3 phases)
 

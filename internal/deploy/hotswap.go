@@ -41,11 +41,6 @@ func (p *Pipeline) HotSwapStage(
 
 	// Copy workspace files into each running container's working directory.
 	for _, ctr := range containers {
-		ctr = strings.TrimSpace(ctr)
-		if ctr == "" {
-			continue
-		}
-
 		// Determine the container's working directory.
 		workDir, err := inspectWorkDir(ctx, ctr)
 		if err != nil {
@@ -61,7 +56,6 @@ func (p *Pipeline) HotSwapStage(
 		cpCmd := exec.CommandContext(ctx, "docker", "cp", src, dst) //nolint:gosec
 		cpCmd.Stdout = logW
 		cpCmd.Stderr = logW
-		cpCmd.Cancel = func() error { return cpCmd.Process.Kill() }
 
 		if err := cpCmd.Run(); err != nil {
 			fmt.Fprintf(logW, "[hot_swap] ERROR: docker cp failed for %s: %v\n", ctr, err)

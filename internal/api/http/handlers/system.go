@@ -33,7 +33,7 @@ func (h *SystemHandler) Version(c *fiber.Ctx) error {
 // Preflight handles GET /api/system/preflight.
 // Returns the full preflight check results as structured JSON.
 func (h *SystemHandler) Preflight(c *fiber.Ctx) error {
-	results := system.RunChecks(c.Context())
+	results := system.RunChecks(c.Context(), system.CheckOptions{})
 	return respondJSON(c, fiber.StatusOK, fiber.Map{
 		"checks":     results,
 		"all_passed": system.AllPassed(results),

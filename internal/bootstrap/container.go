@@ -64,7 +64,7 @@ func NewContainer(cfg config.Config, baseURL string) (*Container, error) {
 	c.MasterKey = masterKey
 
 	// 3. Auth service
-	authSvc, err := app.NewAuthService(database, masterKey)
+	authSvc, err := app.NewAuthService(database)
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap: auth service: %w", err)
 	}
@@ -99,10 +99,10 @@ func NewContainer(cfg config.Config, baseURL string) (*Container, error) {
 	// 9. Pipeline + engine
 	c.Pipeline = deploy.NewPipeline(dc, cfg.WorkspacesDir)
 	c.Supervisor = engine.NewSupervisor()
-	c.Runner = engine.NewRunner(c.Pipeline, qm, database, masterKey, c.Supervisor, c.Broadcaster)
+	c.Runner = engine.NewRunner(c.Pipeline, qm, database, masterKey, tokenCache, c.Broadcaster)
 
 	// 10. Scheduler
-	mon := scheduler.NewMonitor(database)
+	mon := scheduler.NewMonitor(qm)
 	sched, err := scheduler.NewScheduler(database, qm, mon, c.Runner, c.Supervisor)
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap: scheduler: %w", err)
@@ -116,6 +116,8 @@ func NewContainer(cfg config.Config, baseURL string) (*Container, error) {
 	c.HTTPServer = apihttp.NewServer(apihttp.Config{
 		Port:           cfg.Port,
 		BaseURL:        baseURL,
+		Tunnel:         cfg.Tunnel,
+		ListenHost:     cfg.ListenHost,
 		ShutdownCh:     c.ShutdownCh,
 		DB:             database,
 		Docker:         dc,

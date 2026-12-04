@@ -40,7 +40,6 @@ func (p *Pipeline) SwapStage(
 	downCmd.Stdout = logW
 	downCmd.Stderr = logW
 	downCmd.Env = composeEnv(projectSlug)
-	downCmd.Cancel = func() error { return downCmd.Process.Kill() }
 	if err := downCmd.Run(); err != nil {
 		// Non-fatal — may not have existing containers.
 		fmt.Fprintf(logW, "[swap] NOTE: compose down returned: %v (may be first deploy)\n", err)
@@ -60,7 +59,6 @@ func (p *Pipeline) SwapStage(
 	upCmd.Stdout = logW
 	upCmd.Stderr = logW
 	upCmd.Env = composeEnv(projectSlug)
-	upCmd.Cancel = func() error { return upCmd.Process.Kill() }
 
 	if err := upCmd.Run(); err != nil {
 		fmt.Fprintf(logW, "[swap] ERROR: docker compose up failed: %v\n", err)
@@ -96,7 +94,6 @@ func (p *Pipeline) removeConflictingContainers(
 	cfgCmd.Stdout = &buf
 	cfgCmd.Stderr = logW
 	cfgCmd.Env = composeEnv(projectSlug)
-	cfgCmd.Cancel = func() error { return cfgCmd.Process.Kill() }
 
 	if err := cfgCmd.Run(); err != nil {
 		return fmt.Errorf("compose config: %w", err)

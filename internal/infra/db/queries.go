@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -224,27 +225,21 @@ func (db *DB) DeleteProject(id string) error {
 
 func (db *DB) GetProject(id string) (*ProjectRow, error) {
 	row := db.QueryRow(
-		`SELECT id, name, repo_full_name, default_branch, compose_path,
-		        mem_limit_mb, deploy_mode, webhook_secret, env_vars, installation_id, created_at, updated_at
-		 FROM projects WHERE id = ?`, id,
+		`SELECT `+projectColumns+` FROM projects WHERE id = ?`, id,
 	)
 	return scanProject(row)
 }
 
 func (db *DB) GetProjectByRepo(repoFullName string) (*ProjectRow, error) {
 	row := db.QueryRow(
-		`SELECT id, name, repo_full_name, default_branch, compose_path,
-		        mem_limit_mb, deploy_mode, webhook_secret, env_vars, installation_id, created_at, updated_at
-		 FROM projects WHERE repo_full_name = ?`, repoFullName,
+		`SELECT `+projectColumns+` FROM projects WHERE repo_full_name = ?`, repoFullName,
 	)
 	return scanProject(row)
 }
 
 func (db *DB) ListProjects() ([]*ProjectRow, error) {
 	rows, err := db.Query(
-		`SELECT id, name, repo_full_name, default_branch, compose_path,
-		        mem_limit_mb, deploy_mode, webhook_secret, env_vars, installation_id, created_at, updated_at
-		 FROM projects ORDER BY created_at DESC`,
+		`SELECT ` + projectColumns + ` FROM projects ORDER BY created_at DESC`,
 	)
 	if err != nil {
 		return nil, err
@@ -261,11 +256,16 @@ func (db *DB) ListProjects() ([]*ProjectRow, error) {
 	return list, rows.Err()
 }
 
-type projectScanner interface {
+// rowScanner is satisfied by both *sql.Row and *sql.Rows.
+type rowScanner interface {
 	Scan(dest ...any) error
 }
 
-func scanProject(r projectScanner) (*ProjectRow, error) {
+// projectColumns lists the projects columns in the order scanProject reads them.
+const projectColumns = `id, name, repo_full_name, default_branch, compose_path,
+	mem_limit_mb, deploy_mode, webhook_secret, env_vars, installation_id, created_at, updated_at`
+
+func scanProject(r rowScanner) (*ProjectRow, error) {
 	p := &ProjectRow{}
 	err := r.Scan(
 		&p.ID, &p.Name, &p.RepoFullName, &p.DefaultBranch, &p.ComposePath,
@@ -329,11 +329,6 @@ func (db *DB) UpdateJobHeld(id, holdReason string, heldAt time.Time) error {
 	return err
 }
 
-func (db *DB) SetJobLogPath(id, logPath string) error {
-	_, err := db.Exec(`UPDATE deploy_jobs SET log_path = ? WHERE id = ?`, logPath, id)
-	return err
-}
-
 func (db *DB) UpdateJobCommitSHA(id, sha string) error {
 	_, err := db.Exec(`UPDATE deploy_jobs SET commit_sha = ? WHERE id = ?`, sha, id)
 	return err
@@ -341,44 +336,15 @@ func (db *DB) UpdateJobCommitSHA(id, sha string) error {
 
 func (db *DB) GetJob(id string) (*DeployJobRow, error) {
 	row := db.QueryRow(
-		`SELECT id, project_id, commit_sha, branch, status, worker_id,
-		        ram_estimate_mb, peak_rss_mb, estimate_source, hold_reason,
-		        log_path, queued_at, held_at, started_at, finished_at, error
-		 FROM deploy_jobs WHERE id = ?`, id,
+		`SELECT `+jobColumns+` FROM deploy_jobs WHERE id = ?`, id,
 	)
 	return scanJob(row)
-}
-
-func (db *DB) ListJobsByProject(projectID string, limit int) ([]*DeployJobRow, error) {
-	rows, err := db.Query(
-		`SELECT id, project_id, commit_sha, branch, status, worker_id,
-		        ram_estimate_mb, peak_rss_mb, estimate_source, hold_reason,
-		        log_path, queued_at, held_at, started_at, finished_at, error
-		 FROM deploy_jobs WHERE project_id = ?
-		 ORDER BY queued_at DESC LIMIT ?`, projectID, limit,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var list []*DeployJobRow
-	for rows.Next() {
-		j, err := scanJob(rows)
-		if err != nil {
-			return nil, err
-		}
-		list = append(list, j)
-	}
-	return list, rows.Err()
 }
 
 // ListActiveJobs returns all jobs that are not in a terminal state, across all projects.
 func (db *DB) ListActiveJobs() ([]*DeployJobRow, error) {
 	rows, err := db.Query(
-		`SELECT id, project_id, commit_sha, branch, status, worker_id,
-		        ram_estimate_mb, peak_rss_mb, estimate_source, hold_reason,
-		        log_path, queued_at, held_at, started_at, finished_at, error
-		 FROM deploy_jobs
+		`SELECT ` + jobColumns + ` FROM deploy_jobs
 		 WHERE status NOT IN ('success', 'failed')
 		 ORDER BY queued_at ASC`,
 	)
@@ -397,37 +363,12 @@ func (db *DB) ListActiveJobs() ([]*DeployJobRow, error) {
 	return list, rows.Err()
 }
 
-// LastFinishedJobs returns the last N successfully finished jobs for a project.
-// Used by the scheduler to compute the adaptive RAM estimate.
-func (db *DB) LastFinishedJobs(projectID string, n int) ([]*DeployJobRow, error) {
-	rows, err := db.Query(
-		`SELECT id, project_id, commit_sha, branch, status, worker_id,
-		        ram_estimate_mb, peak_rss_mb, estimate_source, hold_reason,
-		        log_path, queued_at, held_at, started_at, finished_at, error
-		 FROM deploy_jobs
-		 WHERE project_id = ? AND status = 'success' AND peak_rss_mb > 0
-		 ORDER BY finished_at DESC LIMIT ?`, projectID, n,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var list []*DeployJobRow
-	for rows.Next() {
-		j, err := scanJob(rows)
-		if err != nil {
-			return nil, err
-		}
-		list = append(list, j)
-	}
-	return list, rows.Err()
-}
+// jobColumns lists the deploy_jobs columns in the order scanJob reads them.
+const jobColumns = `id, project_id, commit_sha, branch, status, worker_id,
+	ram_estimate_mb, peak_rss_mb, estimate_source, hold_reason,
+	log_path, queued_at, held_at, started_at, finished_at, error`
 
-type jobScanner interface {
-	Scan(dest ...any) error
-}
-
-func scanJob(r jobScanner) (*DeployJobRow, error) {
+func scanJob(r rowScanner) (*DeployJobRow, error) {
 	j := &DeployJobRow{}
 	err := r.Scan(
 		&j.ID, &j.ProjectID, &j.CommitSHA, &j.Branch, &j.Status, &j.WorkerID,
@@ -444,91 +385,11 @@ func scanJob(r jobScanner) (*DeployJobRow, error) {
 // Returns ErrNotFound if the project has never been deployed.
 func (db *DB) GetLastDeployForProject(projectID string) (*DeployJobRow, error) {
 	row := db.QueryRow(
-		`SELECT id, project_id, commit_sha, branch, status, worker_id,
-		        ram_estimate_mb, peak_rss_mb, estimate_source, hold_reason,
-		        log_path, queued_at, held_at, started_at, finished_at, error
-		 FROM deploy_jobs
+		`SELECT `+jobColumns+` FROM deploy_jobs
 		 WHERE project_id = ? AND status IN ('success', 'failed')
 		 ORDER BY finished_at DESC LIMIT 1`, projectID,
 	)
 	return scanJob(row)
-}
-
-// ListJobsByProjectPaged returns deploy jobs for a project with offset-based pagination.
-// Results are ordered newest-first. Returns (rows, hasMore, error).
-func (db *DB) ListJobsByProjectPaged(projectID string, limit, offset int) ([]*DeployJobRow, bool, error) {
-	// Fetch one extra row to determine if there are more results.
-	rows, err := db.Query(
-		`SELECT id, project_id, commit_sha, branch, status, worker_id,
-		        ram_estimate_mb, peak_rss_mb, estimate_source, hold_reason,
-		        log_path, queued_at, held_at, started_at, finished_at, error
-		 FROM deploy_jobs WHERE project_id = ?
-		 ORDER BY queued_at DESC LIMIT ? OFFSET ?`, projectID, limit+1, offset,
-	)
-	if err != nil {
-		return nil, false, err
-	}
-	defer rows.Close()
-	var list []*DeployJobRow
-	for rows.Next() {
-		j, err := scanJob(rows)
-		if err != nil {
-			return nil, false, err
-		}
-		list = append(list, j)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, false, err
-	}
-	hasMore := len(list) > limit
-	if hasMore {
-		list = list[:limit]
-	}
-	return list, hasMore, nil
-}
-
-// ListAllJobsPaged returns deploy jobs across all projects with optional status filter and pagination.
-// Results are ordered newest-first. Returns (rows, hasMore, error).
-func (db *DB) ListAllJobsPaged(limit, offset int, status string) ([]*DeployJobRow, bool, error) {
-	var rows *sql.Rows
-	var err error
-	if status != "" {
-		rows, err = db.Query(
-			`SELECT id, project_id, commit_sha, branch, status, worker_id,
-			        ram_estimate_mb, peak_rss_mb, estimate_source, hold_reason,
-			        log_path, queued_at, held_at, started_at, finished_at, error
-			 FROM deploy_jobs WHERE status = ?
-			 ORDER BY queued_at DESC LIMIT ? OFFSET ?`, status, limit+1, offset,
-		)
-	} else {
-		rows, err = db.Query(
-			`SELECT id, project_id, commit_sha, branch, status, worker_id,
-			        ram_estimate_mb, peak_rss_mb, estimate_source, hold_reason,
-			        log_path, queued_at, held_at, started_at, finished_at, error
-			 FROM deploy_jobs
-			 ORDER BY queued_at DESC LIMIT ? OFFSET ?`, limit+1, offset,
-		)
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	defer rows.Close()
-	var list []*DeployJobRow
-	for rows.Next() {
-		j, err := scanJob(rows)
-		if err != nil {
-			return nil, false, err
-		}
-		list = append(list, j)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, false, err
-	}
-	hasMore := len(list) > limit
-	if hasMore {
-		list = list[:limit]
-	}
-	return list, hasMore, nil
 }
 
 // allowedSortColumns is the whitelist of columns valid for ORDER BY in ListDeploymentsAdvanced.
@@ -575,10 +436,7 @@ func (db *DB) ListDeploymentsAdvanced(p DeploymentQueryParams) ([]*DeployJobWith
 
 	where := ""
 	if len(whereParts) > 0 {
-		where = " WHERE " + whereParts[0]
-		for _, wp := range whereParts[1:] {
-			where += " AND " + wp
-		}
+		where = " WHERE " + strings.Join(whereParts, " AND ")
 	}
 
 	fromClause := " FROM deploy_jobs d JOIN projects p ON d.project_id = p.id"

@@ -111,7 +111,7 @@ func (h *Handler) handle(c *fiber.Ctx) error {
 
 	// Get the webhook secret for signature validation.
 	// For GitHub Apps, there is a single app-level secret.
-	secret, err := h.webhookSvc.GetWebhookSecretForRepo("")
+	secret, err := h.webhookSvc.GetWebhookSecret()
 	if err != nil {
 		h.log.Error("failed to load webhook secret", "err", err)
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "internal server error"})
@@ -133,12 +133,8 @@ func (h *Handler) handle(c *fiber.Ctx) error {
 		return c.SendStatus(fiber.StatusOK)
 	}
 
-	// Create a request-scoped context with timeout and delivery ID.
 	ctx, cancel := context.WithTimeout(context.Background(), webhookTimeout)
 	defer cancel()
-	if deliveryID != "" {
-		ctx = withDeliveryID(ctx, deliveryID)
-	}
 
 	if err := h.webhookSvc.RouteEvent(ctx, eventType, body); err != nil {
 		h.log.Error("webhook routing error", "event", eventType, "delivery_id", deliveryID, "err", err)
@@ -151,14 +147,4 @@ func (h *Handler) handle(c *fiber.Ctx) error {
 	}
 
 	return c.SendStatus(fiber.StatusNoContent)
-}
-
-// contextKey is used to store parsed github delivery IDs in the request context.
-type contextKey string
-
-const deliveryIDKey contextKey = "github-delivery"
-
-// withDeliveryID stores the X-GitHub-Delivery header in ctx.
-func withDeliveryID(ctx context.Context, id string) context.Context {
-	return context.WithValue(ctx, deliveryIDKey, id)
 }

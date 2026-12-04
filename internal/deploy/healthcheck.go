@@ -17,19 +17,19 @@ func (p *Pipeline) HealthCheckStage(
 	ctx context.Context,
 	job *domain.DeployJob,
 	projectSlug string,
-	mode HealthMode,
+	mode string,
 	logW io.Writer,
 ) error {
 	logger := p.Log.With("stage", "health_check", "job_id", job.ID)
 	workspaceDir := p.WorkspaceDir(job)
 
-	if mode.Mode == "none" {
+	if mode == domain.HealthModeNone {
 		logger.InfoContext(ctx, "health check mode is none — skipping")
 		fmt.Fprintf(logW, "[health_check] mode=none, skipping\n")
 		return nil
 	}
 
-	fmt.Fprintf(logW, "[health_check] validating compose configuration (mode=%s)\n", mode.Mode)
+	fmt.Fprintf(logW, "[health_check] validating compose configuration (mode=%s)\n", mode)
 
 	// Validate compose config is syntactically correct before swap.
 	cmd := exec.CommandContext(ctx, "docker", "compose", "config", "--quiet") //nolint:gosec
@@ -37,7 +37,6 @@ func (p *Pipeline) HealthCheckStage(
 	cmd.Stdout = logW
 	cmd.Stderr = logW
 	cmd.Env = composeEnv(projectSlug)
-	cmd.Cancel = func() error { return cmd.Process.Kill() }
 
 	if err := cmd.Run(); err != nil {
 		fmt.Fprintf(logW, "[health_check] compose config validation FAILED: %v\n", err)

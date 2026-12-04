@@ -1,9 +1,9 @@
 // Package engine executes deploy jobs end-to-end.
-// runner.go calls pipeline stages, supervisor.go manages goroutine lifecycle,
-// and context.go handles cancellation and timeout propagation.
+// runner.go calls pipeline stages and supervisor.go manages goroutine lifecycle.
 package engine
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -23,6 +23,9 @@ import (
 	"github.com/udaypankhaniya/trangly/internal/queue"
 )
 
+// jobTimeout is the maximum wall-clock time allowed for a single deployment.
+const jobTimeout = 30 * time.Minute
+
 // Runner executes one deploy job end-to-end.
 // This is the ONLY file that calls pipeline stage functions.
 // It uses queue.Manager to update job status at each phase boundary.
@@ -31,7 +34,7 @@ type Runner struct {
 	queue       *queue.Manager
 	db          *db.DB
 	masterKey   []byte
-	supervisor  *Supervisor
+	tokenCache  *github.TokenCache
 	broadcaster *sse.Broadcaster
 	log         *slog.Logger
 }
@@ -42,7 +45,7 @@ func NewRunner(
 	qm *queue.Manager,
 	database *db.DB,
 	masterKey []byte,
-	supervisor *Supervisor,
+	tokenCache *github.TokenCache,
 	broadcaster *sse.Broadcaster,
 ) *Runner {
 	return &Runner{
@@ -50,7 +53,7 @@ func NewRunner(
 		queue:       qm,
 		db:          database,
 		masterKey:   masterKey,
-		supervisor:  supervisor,
+		tokenCache:  tokenCache,
 		broadcaster: broadcaster,
 		log:         slog.Default().With("component", "runner"),
 	}
@@ -60,7 +63,7 @@ func NewRunner(
 // Called exclusively by the scheduler (via the JobRunner interface).
 // Status is updated in the queue at each phase boundary.
 func (r *Runner) Run(ctx context.Context, job *domain.DeployJob) error {
-	jobCtx, cancel := WithJobTimeout(ctx, job)
+	jobCtx, cancel := context.WithTimeout(ctx, jobTimeout)
 	defer cancel()
 
 	logger := r.log.With("job_id", job.ID, "sha", job.ShortSHA())
@@ -73,7 +76,7 @@ func (r *Runner) Run(ctx context.Context, job *domain.DeployJob) error {
 		return r.fail(job, fmt.Errorf("cannot open log file: %w", err))
 	}
 	defer logFile.Close()
-	logW := r.newBroadcastWriter(logFile, job.ID)
+	logW := &broadcastWriter{file: logFile, broadcaster: r.broadcaster, jobID: job.ID}
 
 	// Load project and credentials.
 	project, err := r.db.GetProject(job.ProjectID)
@@ -160,41 +163,41 @@ func (r *Runner) runRebuildPath(
 
 	// --- BUILD ---
 	if err := r.queue.UpdateStatus(job.ID, domain.StatusBuilding); err != nil {
-		cleanup(r, ctx, job, projectSlug, false, logW)
+		r.cleanup(job, projectSlug, false, logW)
 		return r.fail(job, err)
 	}
 	if err := r.pipeline.BuildStage(ctx, job, projectSlug, logW); err != nil {
-		cleanup(r, ctx, job, projectSlug, false, logW)
+		r.cleanup(job, projectSlug, false, logW)
 		return r.fail(job, err)
 	}
 
 	// --- HEALTH CHECK ---
 	if err := r.queue.UpdateStatus(job.ID, domain.StatusHealthCheck); err != nil {
-		cleanup(r, ctx, job, projectSlug, false, logW)
+		r.cleanup(job, projectSlug, false, logW)
 		return r.fail(job, err)
 	}
 	mode, err := deploy.DetectMode(r.pipeline.WorkspaceDir(job), project.ComposePath)
 	if err != nil {
 		logger.WarnContext(ctx, "healthcheck detect failed, using mode=none", "err", err)
-		mode = deploy.HealthMode{Mode: "none"}
+		mode = domain.HealthModeNone
 	}
 	if err := r.pipeline.HealthCheckStage(ctx, job, projectSlug, mode, logW); err != nil {
-		cleanup(r, ctx, job, projectSlug, false, logW)
+		r.cleanup(job, projectSlug, false, logW)
 		return r.fail(job, err)
 	}
 
 	// --- SWAP ---
 	if err := r.queue.UpdateStatus(job.ID, domain.StatusSwapping); err != nil {
-		cleanup(r, ctx, job, projectSlug, false, logW)
+		r.cleanup(job, projectSlug, false, logW)
 		return r.fail(job, err)
 	}
 	if err := r.pipeline.SwapStage(ctx, job, projectSlug, logW); err != nil {
-		cleanup(r, ctx, job, projectSlug, false, logW)
+		r.cleanup(job, projectSlug, false, logW)
 		return r.fail(job, err)
 	}
 
 	// --- CLEANUP (success path) ---
-	cleanup(r, ctx, job, projectSlug, true, logW)
+	r.cleanup(job, projectSlug, true, logW)
 	if err := r.queue.MarkFinished(job.ID, domain.StatusSuccess, ""); err != nil {
 		logger.ErrorContext(ctx, "failed to mark job success", "err", err)
 	}
@@ -219,16 +222,16 @@ func (r *Runner) runHotSwapPath(
 
 	// --- HOT SWAP ---
 	if err := r.queue.UpdateStatus(job.ID, domain.StatusHotSwapping); err != nil {
-		cleanup(r, ctx, job, projectSlug, false, logW)
+		r.cleanup(job, projectSlug, false, logW)
 		return r.fail(job, err)
 	}
 	if err := r.pipeline.HotSwapStage(ctx, job, projectSlug, logW); err != nil {
-		cleanup(r, ctx, job, projectSlug, false, logW)
+		r.cleanup(job, projectSlug, false, logW)
 		return r.fail(job, err)
 	}
 
 	// --- CLEANUP (success path) ---
-	cleanup(r, ctx, job, projectSlug, true, logW)
+	r.cleanup(job, projectSlug, true, logW)
 	if err := r.queue.MarkFinished(job.ID, domain.StatusSuccess, ""); err != nil {
 		logger.ErrorContext(ctx, "failed to mark job success", "err", err)
 	}
@@ -258,7 +261,7 @@ func (r *Runner) getInstallationToken(ctx context.Context, installationID int64)
 	if err != nil {
 		return "", fmt.Errorf("parse github app key: %w", err)
 	}
-	return app.GetInstallationToken(ctx, installationID)
+	return github.NewCachedApp(app, r.tokenCache).GetInstallationToken(ctx, installationID)
 }
 
 func (r *Runner) setCommitStatus(job *domain.DeployJob, repoFullName, token, state string) {
@@ -275,7 +278,7 @@ func (r *Runner) setCommitStatus(job *domain.DeployJob, repoFullName, token, sta
 
 // cleanup runs CleanupStage on a background context with a 2-minute timeout so
 // it always completes even if the job context was cancelled, but never hangs indefinitely.
-func cleanup(r *Runner, _ context.Context, job *domain.DeployJob, projectSlug string, succeeded bool, logW io.Writer) {
+func (r *Runner) cleanup(job *domain.DeployJob, projectSlug string, succeeded bool, logW io.Writer) {
 	cleanCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	r.pipeline.CleanupStage(cleanCtx, job, projectSlug, succeeded, logW)
@@ -290,7 +293,7 @@ func safeSlug(name string) string {
 		case c >= 'a' && c <= 'z':
 			slug = append(slug, c)
 		case c >= 'A' && c <= 'Z':
-			slug = append(slug, c+32) // toLower
+			slug = append(slug, c-'A'+'a')
 		case c >= '0' && c <= '9':
 			slug = append(slug, c)
 		default:
@@ -299,11 +302,7 @@ func safeSlug(name string) string {
 			}
 		}
 	}
-	// Trim trailing dash.
-	for len(slug) > 0 && slug[len(slug)-1] == '-' {
-		slug = slug[:len(slug)-1]
-	}
-	return string(slug)
+	return strings.TrimRight(string(slug), "-")
 }
 
 func openJobLog(path string) (*os.File, error) {
@@ -324,15 +323,6 @@ type broadcastWriter struct {
 	buf         []byte
 }
 
-// newBroadcastWriter creates a writer that tees to the log file and SSE subscribers.
-func (r *Runner) newBroadcastWriter(file io.Writer, jobID string) *broadcastWriter {
-	return &broadcastWriter{
-		file:        file,
-		broadcaster: r.broadcaster,
-		jobID:       jobID,
-	}
-}
-
 func (w *broadcastWriter) Write(p []byte) (int, error) {
 	n, err := w.file.Write(p)
 	if err != nil {
@@ -341,13 +331,7 @@ func (w *broadcastWriter) Write(p []byte) (int, error) {
 	// Buffer and broadcast complete lines.
 	w.buf = append(w.buf, p[:n]...)
 	for {
-		idx := -1
-		for i, b := range w.buf {
-			if b == '\n' {
-				idx = i
-				break
-			}
-		}
+		idx := bytes.IndexByte(w.buf, '\n')
 		if idx < 0 {
 			break
 		}
@@ -359,8 +343,3 @@ func (w *broadcastWriter) Write(p []byte) (int, error) {
 	}
 	return n, nil
 }
-
-// ensure Runner implements the scheduler.JobRunner interface at compile time.
-var _ interface {
-	Run(ctx context.Context, job *domain.DeployJob) error
-} = (*Runner)(nil)

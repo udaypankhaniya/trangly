@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/udaypankhaniya/trangly/internal/config"
 	"github.com/udaypankhaniya/trangly/internal/infra/system"
@@ -40,7 +41,7 @@ func (a *App) Run() error {
 
 	// --- 1. Preflight checks ---
 	ctx := context.Background()
-	results := system.RunChecks(ctx)
+	results := system.RunChecks(ctx, system.CheckOptions{Tunnel: a.cfg.Tunnel, Port: a.cfg.Port})
 	allOK := true
 	for _, r := range results {
 		switch r.Status {
@@ -65,7 +66,7 @@ func (a *App) Run() error {
 
 	// --- 3. Warn if no admin exists ---
 	if exists, _ := c.DB.UserExists(); !exists {
-		logger.Warn("no admin account found -- visit http://localhost:" + fmt.Sprintf("%d", a.cfg.Port) + "/setup or run `" + version.AppBinary + " setup` to create one")
+		logger.Warn(fmt.Sprintf("no admin account found -- visit http://localhost:%d/setup or run `%s setup` to create one", a.cfg.Port, version.AppBinary))
 	}
 
 	// --- 4. Graceful signal context ---
@@ -103,7 +104,7 @@ func (a *App) Run() error {
 
 	// --- Graceful shutdown ---
 	logger.Info("draining active jobs (up to 30s)...")
-	drainCtx, cancel := context.WithTimeout(context.Background(), 30*1_000_000_000)
+	drainCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	c.Supervisor.Drain(drainCtx)
 

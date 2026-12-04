@@ -25,7 +25,7 @@ func NewTerminalHandler(docker *docker.Client) *TerminalHandler {
 
 // ListContainers returns running containers, optionally filtered by compose project slug.
 func (h *TerminalHandler) ListContainers(c *fiber.Ctx) error {
-	ctx, cancel := requestCtx(c)
+	ctx, cancel := requestCtx()
 	defer cancel()
 
 	slug := c.Query("project")

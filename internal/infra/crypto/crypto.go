@@ -1,6 +1,6 @@
-// Package crypto provides AES-256-GCM encryption and Argon2id key derivation.
+// Package crypto provides AES-256-GCM encryption and random byte generation.
 // All secrets stored by Trangly (GitHub App PEM, project env vars, webhook secrets)
-// are encrypted with a master key derived from the admin password via Argon2id.
+// are encrypted with the random master key kept in the data directory.
 package crypto
 
 import (
@@ -10,30 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-
-	"golang.org/x/crypto/argon2"
 )
-
-const (
-	// Argon2id parameters — OWASP recommended minimum.
-	argonTime    = 1
-	argonMemory  = 64 * 1024 // 64 MB
-	argonThreads = 4
-	argonKeyLen  = 32 // 256-bit key for AES-256
-
-	// SaltSize is the number of random bytes used as the Argon2id salt.
-	SaltSize = 16
-)
-
-// DeriveKey derives a 32-byte AES key from a password and salt using Argon2id.
-// The salt must be SaltSize bytes; generate it with RandomBytes(SaltSize) on first use.
-func DeriveKey(password string, salt []byte) ([]byte, error) {
-	if len(salt) != SaltSize {
-		return nil, fmt.Errorf("crypto: salt must be %d bytes, got %d", SaltSize, len(salt))
-	}
-	key := argon2.IDKey([]byte(password), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
-	return key, nil
-}
 
 // Encrypt encrypts plaintext with AES-256-GCM using the provided 32-byte key.
 // The returned ciphertext is: nonce (12 bytes) || encrypted data || GCM tag.

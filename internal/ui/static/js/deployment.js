@@ -70,74 +70,20 @@ class DeploymentPage {
   // ── Pipeline Phase Logic ──────────────────────────────────────
 
   get pipelinePhases() {
-    if (this.deployment?.deploy_mode === 'hot_swap') {
-      return ['fetch', 'hot_swap', 'cleanup'];
-    }
-    return ['fetch', 'build', 'health_check', 'swap', 'cleanup'];
+    return pipelinePhases(this.deployment?.deploy_mode);
   }
 
   phaseState(phase) {
-    const d = this.deployment;
-    if (!d) return 'pending';
-
-    const isHotSwap = d.deploy_mode === 'hot_swap';
-    const order = isHotSwap
-      ? ['running', 'hot_swapping', 'success']
-      : ['running', 'building', 'health_check', 'swapping', 'success'];
-
-    const phaseMap = isHotSwap
-      ? { fetch: 'running', hot_swap: 'hot_swapping', cleanup: 'success' }
-      : { fetch: 'running', build: 'building', health_check: 'health_check', swap: 'swapping', cleanup: 'success' };
-
-    if (d.status === 'success') return 'done';
-
-    if (d.status === 'failed') {
-      let failedStatus = 'running';
-      const m = d.error?.match(/pipeline\[(\w+)]/);
-      if (m) {
-        const s = isHotSwap
-          ? { fetch: 'running', hot_swap: 'hot_swapping' }
-          : { fetch: 'running', build: 'building', health_check: 'health_check', swap: 'swapping' };
-        failedStatus = s[m[1]] || 'running';
-      }
-      const failIdx = order.indexOf(failedStatus);
-      const pidx = order.indexOf(phaseMap[phase]);
-      if (pidx < failIdx) return 'done';
-      if (pidx === failIdx) return 'active';
-      return 'pending';
-    }
-
-    const cur = order.indexOf(d.status);
-    const pidx = order.indexOf(phaseMap[phase]);
-    if (cur < 0) return 'pending';
-    if (pidx < cur) return 'done';
-    if (pidx === cur) return 'active';
-    return 'pending';
+    return pipelinePhaseState(this.deployment, this.deployment?.deploy_mode, phase);
   }
 
   pipelineStepClass(phase) {
-    const state = this.phaseState(phase);
-    const isFailed = state === 'active' && this.deployment?.status === 'failed';
-    return {
-      'ps-step--active':   state === 'active' && !isFailed,
-      'ps-step--done':     state === 'done',
-      'ps-step--pending':  state === 'pending',
-      'ps-step--failed':   isFailed,
-      'ps-step--selected': this.selectedPhase === phase,
-    };
+    return pipelineStepClasses(this.deployment, this.deployment?.deploy_mode, phase, this.selectedPhase);
   }
 
   selectPhase(phase) {
     this.selectedPhase = phase;
-    const el = document.getElementById('log-output');
-    if (!el || this.logLines.length === 0) return;
-    const keyword = phase.replace(/_/g, ' ').toLowerCase();
-    const idx = this.logLines.findIndex(l =>
-      l.toLowerCase().includes(keyword) || l.toLowerCase().includes(phase.toLowerCase())
-    );
-    if (idx < 0) return;
-    const lineEls = el.querySelectorAll('.log-line');
-    if (lineEls[idx]) lineEls[idx].scrollIntoView({ behavior: 'smooth', block: 'start' });
+    scrollLogToPhase(this.logLines, phase);
   }
 
   // ── Time Helpers ──────────────────────────────────────────────

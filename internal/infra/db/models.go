@@ -1,9 +1,13 @@
 package db
 
-import "time"
+import (
+	"time"
+
+	"github.com/udaypankhaniya/trangly/internal/domain"
+)
 
 // These types mirror the SQLite table rows exactly.
-// They are internal to the db package; the app layer maps them to domain types.
+// The app layer maps them to domain types.
 
 // UserRow mirrors the users table.
 type UserRow struct {
@@ -29,13 +33,6 @@ type GitHubAppRow struct {
 	InstallationID int64
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
-}
-
-// StateTokenRow mirrors the state_tokens table.
-type StateTokenRow struct {
-	Token     string
-	ExpiresAt time.Time
-	Used      bool
 }
 
 // ProjectRow mirrors the projects table.
@@ -89,4 +86,33 @@ type DeployJobRow struct {
 	StartedAt      *time.Time
 	FinishedAt     *time.Time
 	Error          *string
+}
+
+// ToDomain converts the row to a domain.DeployJob. NULL text columns become "".
+func (r *DeployJobRow) ToDomain() *domain.DeployJob {
+	j := &domain.DeployJob{
+		ID:             r.ID,
+		ProjectID:      r.ProjectID,
+		CommitSHA:      r.CommitSHA,
+		Branch:         r.Branch,
+		Status:         r.Status,
+		WorkerID:       r.WorkerID,
+		RAMEstimateMB:  r.RAMEstimateMB,
+		PeakRSSMB:      r.PeakRSSMB,
+		EstimateSource: r.EstimateSource,
+		QueuedAt:       r.QueuedAt,
+		HeldAt:         r.HeldAt,
+		StartedAt:      r.StartedAt,
+		FinishedAt:     r.FinishedAt,
+	}
+	if r.HoldReason != nil {
+		j.HoldReason = *r.HoldReason
+	}
+	if r.LogPath != nil {
+		j.LogPath = *r.LogPath
+	}
+	if r.Error != nil {
+		j.Error = *r.Error
+	}
+	return j
 }
